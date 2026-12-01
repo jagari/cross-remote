@@ -1,11 +1,12 @@
-use cross_remote_core::config::AppConfig;
+use cross_remote_core::config::{AppConfig, SavedDevice};
 use cross_remote_core::keymap::dom_code_to_logical;
 use cross_remote_core::protocol::{EdgeDirection, InputEvent, LogicalKey, MouseButton, RemoteVideoConfig};
 use cross_remote_native::{check_permissions, open_permission_settings, PermissionStatus};
 use std::sync::Arc;
-use tauri::State;
+use tauri::{AppHandle, State};
 
 use crate::engine::{EngineState, LocalStatus, SessionSnapshot, TransferItem};
+use crate::updater::{self, UpdateInfo};
 
 #[tauri::command]
 pub async fn get_status(engine: State<'_, Arc<EngineState>>) -> Result<LocalStatus, String> {
@@ -281,4 +282,56 @@ pub async fn get_permissions() -> Result<PermissionStatus, String> {
 #[tauri::command]
 pub async fn open_permission_panel(kind: String) -> Result<(), String> {
     open_permission_settings(&kind).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub async fn save_device(
+    engine: State<'_, Arc<EngineState>>,
+    device: SavedDevice,
+) -> Result<AppConfig, String> {
+    engine.save_device(device).await.map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub async fn remove_saved_device(
+    engine: State<'_, Arc<EngineState>>,
+    id: String,
+) -> Result<AppConfig, String> {
+    engine
+        .remove_saved_device(&id)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub async fn connect_saved_device(
+    engine: State<'_, Arc<EngineState>>,
+    id: String,
+) -> Result<SessionSnapshot, String> {
+    engine
+        .connect_saved_device(&id)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub fn get_app_version() -> String {
+    updater::current_version().to_string()
+}
+
+#[tauri::command]
+pub async fn check_for_updates() -> Result<UpdateInfo, String> {
+    updater::check_for_updates()
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub async fn download_and_install_update(
+    app: AppHandle,
+    info: UpdateInfo,
+) -> Result<(), String> {
+    updater::download_and_install_update(app, info)
+        .await
+        .map_err(|e| e.to_string())
 }

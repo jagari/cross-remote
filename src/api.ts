@@ -7,8 +7,10 @@ import type {
   MouseButton,
   PermissionStatus,
   RemoteVideoConfig,
+  SavedDevice,
   SessionSnapshot,
   TransferItem,
+  UpdateInfo,
 } from "./types";
 
 export function isTauriRuntime(): boolean {
@@ -55,6 +57,16 @@ export const api = {
   getPermissions: () => invoke<PermissionStatus>("get_permissions"),
   openPermissionPanel: (kind: "accessibility" | "screen_recording") =>
     invoke<void>("open_permission_panel", { kind }),
+  saveDevice: (device: SavedDevice) =>
+    invoke<AppConfig>("save_device", { device }),
+  removeSavedDevice: (id: string) =>
+    invoke<AppConfig>("remove_saved_device", { id }),
+  connectSavedDevice: (id: string) =>
+    invoke<SessionSnapshot>("connect_saved_device", { id }),
+  getAppVersion: () => invoke<string>("get_app_version"),
+  checkForUpdates: () => invoke<UpdateInfo>("check_for_updates"),
+  downloadAndInstallUpdate: (info: UpdateInfo) =>
+    invoke<void>("download_and_install_update", { info }),
   listenEvent: <T>(name: string, cb: (payload: T) => void): Promise<UnlistenFn> =>
     listen<T>(name, (ev) => cb(ev.payload)),
 };

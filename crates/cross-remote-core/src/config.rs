@@ -23,8 +23,31 @@ pub struct TrustedPeer {
     pub last_known_ips: Vec<String>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SavedDevice {
+    pub id: String,
+    pub name: String,
+    pub os: OsType,
+    #[serde(default)]
+    pub addresses: Vec<String>,
+    #[serde(default)]
+    pub relay_server: Option<String>,
+    #[serde(default)]
+    pub relay_room_code: Option<String>,
+    #[serde(default)]
+    pub public_key_b64: Option<String>,
+    #[serde(default)]
+    pub pinned: bool,
+    #[serde(default)]
+    pub last_connected_ms: u64,
+}
+
 fn default_language() -> String {
     "auto".to_string()
+}
+
+fn default_true() -> bool {
+    true
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -40,12 +63,16 @@ pub struct AppConfig {
     pub relay_room_code: String,
     pub prefer_wired: bool,
     pub auto_reconnect: bool,
+    #[serde(default = "default_true")]
+    pub auto_check_updates: bool,
     pub clipboard_sync_enabled: bool,
     pub download_dir: String,
     pub smart_keymap: SmartKeyMapConfig,
     pub edge_switch: EdgeSwitchConfig,
     pub placements: Vec<PeerPlacement>,
     pub trusted_peers: Vec<TrustedPeer>,
+    #[serde(default)]
+    pub saved_devices: Vec<SavedDevice>,
     pub remote_video: RemoteVideoConfig,
 }
 
@@ -87,12 +114,14 @@ impl AppConfig {
             relay_room_code: room_code,
             prefer_wired: true,
             auto_reconnect: true,
+            auto_check_updates: true,
             clipboard_sync_enabled: true,
             download_dir,
             smart_keymap: SmartKeyMapConfig::default(),
             edge_switch: EdgeSwitchConfig::default(),
             placements: Vec::new(),
             trusted_peers: Vec::new(),
+            saved_devices: Vec::new(),
             remote_video: RemoteVideoConfig::default(),
         }
     }
@@ -114,6 +143,33 @@ impl AppConfig {
 
     pub fn untrust_peer(&mut self, device_id: &str) {
         self.trusted_peers.retain(|p| p.device_id != device_id);
+    }
+
+    pub fn upsert_saved_device(&mut self, mut device: SavedDevice) {
+        // Deduplicate and preserve existing addresses/relay info when merging
+        if let Some(existing) = self.saved_devices.iter().find(|d| d.id == device.id) {
+            for addr in &existing.addresses {
+                if !device.addresses.contains(addr) {
+                    device.addresses.push(addr.clone());
+                }
+            }
+            if device.relay_server.is_none() {
+                device.relay_server = existing.relay_server.clone();
+            }
+            if device.relay_room_code.is_none() {
+                device.relay_room_code = existing.relay_room_code.clone();
+            }
+            if device.public_key_b64.is_none() {
+                device.public_key_b64 = existing.public_key_b64.clone();
+            }
+        }
+        device.addresses.truncate(6);
+        self.saved_devices.retain(|d| d.id != device.id);
+        self.saved_devices.insert(0, device);
+    }
+
+    pub fn remove_saved_device(&mut self, id: &str) {
+        self.saved_devices.retain(|d| d.id != id);
     }
 
     pub fn config_path() -> Result<PathBuf> {

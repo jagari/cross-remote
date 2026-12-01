@@ -62,6 +62,27 @@ export interface Translations {
     copyCode: string;
     waitingRelay: string;
     hostOnRelay: string;
+    savedDevicesTitle: string;
+    savedDevicesSubtitle: string;
+    addDeviceBtn: string;
+    savedDevicesEmpty: string;
+    onlineBadge: string;
+    offlineBadge: string;
+    saveDeviceBtn: string;
+    savedBadge: string;
+    editDeviceTitle: string;
+    addDeviceTitle: string;
+    deviceNameField: string;
+    osField: string;
+    addressesField: string;
+    addressesPlaceholder: string;
+    relayServerOptional: string;
+    relayCodeOptional: string;
+    cancel: string;
+    save: string;
+    deleteDevice: string;
+    editDevice: string;
+    relayConfigured: string;
   };
   layout: {
     title: string;
@@ -159,6 +180,22 @@ export interface Translations {
     trustedTitle: (n: number) => string;
     trustedEmpty: string;
     removeTrust: string;
+    updateTitle: string;
+    updateDesc: string;
+    currentVersion: string;
+    autoCheckUpdatesTitle: string;
+    autoCheckUpdatesDesc: string;
+    checkNowBtn: string;
+    checking: string;
+    upToDate: string;
+    newVersionReady: (v: string) => string;
+    installUpdateBtn: string;
+    updatingBanner: (v: string) => string;
+    laterBtn: string;
+    stageDownloading: string;
+    stageVerifying: string;
+    stageInstalling: string;
+    stageRestarting: string;
   };
   pairing: {
     pairNewTitle: string;
@@ -233,6 +270,27 @@ export const DICT: Record<ResolvedLang, Translations> = {
       copyCode: "코드 복사",
       waitingRelay: "릴레이 대기 중…",
       hostOnRelay: "릴레이 대기 켜기",
+      savedDevicesTitle: "내 저장된 기기",
+      savedDevicesSubtitle: "연결한 기기가 자동 저장되며, 유선 → Wi-Fi → 릴레이 순으로 원클릭 연결됩니다.",
+      addDeviceBtn: "기기 추가",
+      savedDevicesEmpty: "저장된 기기가 없습니다. 주변 기기를 연결하거나 “기기 추가”로 IP/릴레이를 미리 저장해 두세요.",
+      onlineBadge: "온라인",
+      offlineBadge: "오프라인",
+      saveDeviceBtn: "내 기기 저장",
+      savedBadge: "저장됨",
+      editDeviceTitle: "저장된 기기 편집",
+      addDeviceTitle: "내 기기 직접 저장",
+      deviceNameField: "기기 이름 (별칭)",
+      osField: "운영체제",
+      addressesField: "IP 주소 목록 (쉼표로 구분)",
+      addressesPlaceholder: "예: 169.254.10.2:24800, 192.168.1.42:24800",
+      relayServerOptional: "릴레이 서버 주소 (선택)",
+      relayCodeOptional: "릴레이 방 코드 (선택, 예: CR-1234-5678)",
+      cancel: "취소",
+      save: "저장",
+      deleteDevice: "삭제",
+      editDevice: "편집",
+      relayConfigured: "릴레이 설정됨",
     },
     layout: {
       title: "유니버설 디스플레이 배치",
@@ -336,6 +394,22 @@ export const DICT: Record<ResolvedLang, Translations> = {
       trustedTitle: (n) => `신뢰된 기기 (${n})`,
       trustedEmpty: "아직 신뢰된 기기가 없습니다. 한 번만 페어링하면 다음부터 자동 연결됩니다.",
       removeTrust: "신뢰 해제",
+      updateTitle: "소프트웨어 자동 업데이트",
+      updateDesc: "GitHub Releases에서 최신 버전을 확인하고 원클릭으로 자동 설치합니다.",
+      currentVersion: "현재 버전",
+      autoCheckUpdatesTitle: "앱 실행 시 자동으로 업데이트 확인",
+      autoCheckUpdatesDesc: "새 버전이 출시되면 상단 배너로 즉시 알려줍니다.",
+      checkNowBtn: "업데이트 확인",
+      checking: "확인 중…",
+      upToDate: "최신 버전을 사용 중입니다.",
+      newVersionReady: (v) => `새 버전 v${v}이 출시되었습니다!`,
+      installUpdateBtn: "지금 업데이트 및 설치",
+      updatingBanner: (v) => `Cross Remote v${v} 새 버전이 있습니다`,
+      laterBtn: "나중에",
+      stageDownloading: "다운로드 중",
+      stageVerifying: "SHA-256 무결성 검증 중…",
+      stageInstalling: "업데이트 설치 중…",
+      stageRestarting: "앱을 재시작하는 중…",
     },
     pairing: {
       pairNewTitle: "새 기기 페어링 요청",
@@ -408,6 +482,27 @@ export const DICT: Record<ResolvedLang, Translations> = {
       copyCode: "Copy code",
       waitingRelay: "Waiting on Relay…",
       hostOnRelay: "Host on Relay",
+      savedDevicesTitle: "My Saved Devices",
+      savedDevicesSubtitle: "Connected computers are saved automatically — one click tries Wired → Wi-Fi → Relay.",
+      addDeviceBtn: "Add Device",
+      savedDevicesEmpty: "No saved devices yet. Connect to a nearby device or click “Add Device” to bookmark an IP or Relay code.",
+      onlineBadge: "Online",
+      offlineBadge: "Offline",
+      saveDeviceBtn: "Save Device",
+      savedBadge: "Saved",
+      editDeviceTitle: "Edit Saved Device",
+      addDeviceTitle: "Save New Device",
+      deviceNameField: "Device Name / Nickname",
+      osField: "Operating System",
+      addressesField: "IP Addresses (comma-separated)",
+      addressesPlaceholder: "e.g. 169.254.10.2:24800, 192.168.1.42:24800",
+      relayServerOptional: "Relay Server (optional)",
+      relayCodeOptional: "Relay Room Code (optional, e.g. CR-1234-5678)",
+      cancel: "Cancel",
+      save: "Save",
+      deleteDevice: "Remove",
+      editDevice: "Edit",
+      relayConfigured: "Relay Ready",
     },
     layout: {
       title: "Universal Display Layout",
@@ -512,6 +607,22 @@ export const DICT: Record<ResolvedLang, Translations> = {
       trustedTitle: (n) => `Trusted Devices (${n})`,
       trustedEmpty: "No trusted devices yet. Pair with a computer once to enable instant zero-click connections.",
       removeTrust: "Remove trust",
+      updateTitle: "Automatic Software Updates",
+      updateDesc: "Checks GitHub Releases and installs verified updates with one click.",
+      currentVersion: "Current version",
+      autoCheckUpdatesTitle: "Automatically check for updates on launch",
+      autoCheckUpdatesDesc: "Shows a banner whenever a newer version of Cross Remote is available.",
+      checkNowBtn: "Check for Updates",
+      checking: "Checking…",
+      upToDate: "You are on the latest version.",
+      newVersionReady: (v) => `Version v${v} is ready to install!`,
+      installUpdateBtn: "Download & Install Update",
+      updatingBanner: (v) => `Cross Remote v${v} is available`,
+      laterBtn: "Later",
+      stageDownloading: "Downloading",
+      stageVerifying: "Verifying SHA-256 integrity…",
+      stageInstalling: "Installing update…",
+      stageRestarting: "Restarting Cross Remote…",
     },
     pairing: {
       pairNewTitle: "Pair New Device",

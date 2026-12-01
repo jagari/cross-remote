@@ -1,5 +1,5 @@
 import { useEffect, useState } from "react";
-import { AlertCircle, X } from "lucide-react";
+import { AlertCircle, Download, Sparkles, X } from "lucide-react";
 import { api, isTauriRuntime } from "./api";
 import { DeviceList } from "./components/DeviceList";
 import { DisplayLayoutEditor } from "./components/DisplayLayoutEditor";
@@ -21,8 +21,11 @@ import type {
   OutboundPinEvent,
   PairingPrompt,
   RemoteVideoConfig,
+  SavedDevice,
   SessionSnapshot,
   TransferItem,
+  UpdateInfo,
+  UpdateProgress,
 } from "./types";
 
 const FALLBACK_STATUS: LocalStatus = {
@@ -67,6 +70,7 @@ const FALLBACK_STATUS: LocalStatus = {
     relay_room_code: "CR-4829-1034",
     prefer_wired: true,
     auto_reconnect: true,
+    auto_check_updates: true,
     clipboard_sync_enabled: true,
     download_dir: "~/Downloads/CrossRemote",
     smart_keymap: { swap_cmd_ctrl_across_os: true },
@@ -81,6 +85,7 @@ const FALLBACK_STATUS: LocalStatus = {
       },
     ],
     trusted_peers: [],
+    saved_devices: [],
     remote_video: {
       display_index: 0,
       target_fps: 30,
@@ -116,6 +121,12 @@ export function App() {
   const [inboundPairing, setInboundPairing] = useState<PairingPrompt | null>(null);
   const [outboundPin, setOutboundPin] = useState<OutboundPinEvent | null>(null);
 
+  const [appVersion, setAppVersion] = useState("0.3.0");
+  const [updateInfo, setUpdateInfo] = useState<UpdateInfo | null>(null);
+  const [updateBannerDismissed, setUpdateBannerDismissed] = useState(false);
+  const [updateProgress, setUpdateProgress] = useState<UpdateProgress | null>(null);
+  const [checkingUpdate, setCheckingUpdate] = useState(false);
+
   const { t, lang } = useTranslations(status.config.language);
 
   const showError = (err: unknown) => {
@@ -130,6 +141,11 @@ export function App() {
       .getStatus()
       .then((st) => setStatus(st))
       .catch(showError);
+
+    api
+      .getAppVersion()
+      .then((v) => setAppVersion(v))
+      .catch(() => {});
 
     const unlisteners: Promise<() => void>[] = [
       api.listenEvent<DiscoveredPeer[]>("peers-updated", (peers) => {
@@ -159,6 +175,13 @@ export function App() {
       }),
       api.listenEvent<TransferItem[]>("transfers-updated", (transfers) => {
         setStatus((prev) => ({ ...prev, transfers }));
+      }),
+      api.listenEvent<UpdateInfo>("update-available", (info) => {
+        setUpdateInfo(info);
+        setUpdateBannerDismissed(false);
+      }),
+      api.listenEvent<UpdateProgress>("update-progress", (prog) => {
+        setUpdateProgress(prog);
       }),
       api.listenEvent<string>("engine-error", (msg) => {
         setErrorBanner(msg);
@@ -190,6 +213,45 @@ export function App() {
       const refreshed = await api.getStatus();
       setStatus(refreshed);
     });
+
+  const handleConnectSavedDevice = (id: string) =>
+    runAction(async () => {
+      const session = await api.connectSavedDevice(id);
+      setStatus((prev) => ({ ...prev, session }));
+      const refreshed = await api.getStatus();
+      setStatus(refreshed);
+    });
+
+  const handleSaveDevice = async (device: SavedDevice) => {
+    if (!isTauriRuntime()) {
+      setStatus((prev) => ({
+        ...prev,
+        config: {
+          ...prev.config,
+          saved_devices: [
+            device,
+            ...prev.config.saved_devices.filter((d) => d.id !== device.id),
+          ],
+        },
+      }));
+      return;
+    }
+    try {
+      const saved = await api.saveDevice(device);
+      setStatus((prev) => ({ ...prev, config: saved }));
+    } catch (err) {
+      showError(err);
+    }
+  };
+
+  const handleRemoveSavedDevice = async (id: string) => {
+    try {
+      const saved = await api.removeSavedDevice(id);
+      setStatus((prev) => ({ ...prev, config: saved }));
+    } catch (err) {
+      showError(err);
+    }
+  };
 
   const handleConnectManualIp = (address: string) =>
     runAction(async () => {
@@ -317,6 +379,34 @@ export function App() {
     }
   };
 
+  const handleCheckForUpdates = async () => {
+    setCheckingUpdate(true);
+    setErrorBanner(null);
+    try {
+      const info = await api.checkForUpdates();
+      setUpdateInfo(info);
+      if (info.update_available) {
+        setUpdateBannerDismissed(false);
+      }
+    } catch (err) {
+      showError(err);
+    } finally {
+      setCheckingUpdate(false);
+    }
+  };
+
+  const handleInstallUpdate = async (info: UpdateInfo) => {
+    setErrorBanner(null);
+    try {
+      await api.downloadAndInstallUpdate(info);
+    } catch (err) {
+      showError(err);
+    }
+  };
+
+  const isInstallingUpdate =
+    updateProgress !== null && updateProgress.stage !== "error";
+
   return (
     <div className="h-screen w-screen flex overflow-hidden bg-[#F5F5F7]">
       <Sidebar
@@ -331,6 +421,39 @@ export function App() {
       />
 
       <main className="flex-1 flex flex-col min-w-0 overflow-hidden">
+        {/* Global Auto-Update Banner */}
+        {updateInfo?.update_available && !updateBannerDismissed && (
+          <div className="mx-6 mt-4 px-4 py-2.5 rounded-xl bg-gradient-to-r from-blue-600 to-indigo-600 text-white text-xs flex flex-wrap items-center justify-between gap-3 shrink-0 shadow-sm">
+            <div className="flex items-center gap-2">
+              <Sparkles className="w-4 h-4 shrink-0 text-amber-200" />
+              <span className="font-semibold">
+                {t.settings.updatingBanner(updateInfo.latest_version)}
+              </span>
+              {updateProgress && (
+                <span className="font-mono-code text-blue-100">
+                  · {updateProgress.percent}% ({updateProgress.message})
+                </span>
+              )}
+            </div>
+            <div className="flex items-center gap-2">
+              <button
+                disabled={isInstallingUpdate}
+                onClick={() => handleInstallUpdate(updateInfo)}
+                className="px-3 py-1 rounded-lg bg-white text-blue-700 hover:bg-blue-50 disabled:opacity-60 text-[11px] font-semibold flex items-center gap-1 cursor-pointer"
+              >
+                <Download className="w-3.5 h-3.5" />
+                {t.settings.installUpdateBtn}
+              </button>
+              <button
+                onClick={() => setUpdateBannerDismissed(true)}
+                className="px-2 py-1 rounded-lg bg-white/15 hover:bg-white/25 text-[11px] font-medium cursor-pointer"
+              >
+                {t.settings.laterBtn}
+              </button>
+            </div>
+          </div>
+        )}
+
         {errorBanner && (
           <div className="mx-6 mt-4 px-4 py-2.5 rounded-xl bg-red-50 border border-red-200 text-red-800 text-xs flex items-center justify-between gap-3 shrink-0">
             <span className="flex items-center gap-2">
@@ -357,6 +480,9 @@ export function App() {
               busy={busy}
               t={t}
               onConnectPeer={handleConnectPeer}
+              onConnectSavedDevice={handleConnectSavedDevice}
+              onSaveDevice={handleSaveDevice}
+              onRemoveSavedDevice={handleRemoveSavedDevice}
               onConnectManualIp={handleConnectManualIp}
               onConnectRelay={handleConnectRelay}
               onToggleRelayHost={handleToggleRelayHost}
@@ -404,11 +530,17 @@ export function App() {
             <SettingsPanel
               config={status.config}
               permissions={status.permissions}
+              appVersion={appVersion}
+              updateInfo={updateInfo}
+              updateProgress={updateProgress}
+              checkingUpdate={checkingUpdate}
               t={t}
               onUpdateConfig={handleUpdateConfig}
               onUntrustPeer={handleUntrustPeer}
               onRefreshPermissions={handleRefreshPermissions}
               onOpenPermissionSettings={handleOpenPermissionSettings}
+              onCheckForUpdates={handleCheckForUpdates}
+              onInstallUpdate={handleInstallUpdate}
             />
           )}
         </div>

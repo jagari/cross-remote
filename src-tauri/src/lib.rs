@@ -1,6 +1,7 @@
 mod commands;
 mod engine;
 mod tray;
+mod updater;
 
 use engine::EngineState;
 use tauri::Manager;
@@ -53,6 +54,12 @@ pub fn run() {
             commands::send_file,
             commands::get_permissions,
             commands::open_permission_panel,
+            commands::save_device,
+            commands::remove_saved_device,
+            commands::connect_saved_device,
+            commands::get_app_version,
+            commands::check_for_updates,
+            commands::download_and_install_update,
         ])
         .run(tauri::generate_context!())
         .expect("error while running Cross Remote");

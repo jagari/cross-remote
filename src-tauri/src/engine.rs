@@ -1,8 +1,9 @@
 use anyhow::{bail, Context, Result};
 use base64::Engine as _;
-use cross_remote_core::config::{AppConfig, TrustedPeer};
+use cross_remote_core::config::{AppConfig, SavedDevice, TrustedPeer};
 use cross_remote_core::discovery::{
-    list_local_interfaces, now_ms, DiscoveredPeer, DiscoveryService, LocalInterfaceInfo,
+    classify_interface, list_local_interfaces, now_ms, DiscoveredEndpoint, DiscoveredPeer,
+    DiscoveryService, LocalInterfaceInfo,
 };
 use cross_remote_core::keymap::translate_key_for_peer;
 use cross_remote_core::layout::{
@@ -221,6 +222,7 @@ impl EngineState {
         engine.spawn_input_hook_loop();
         engine.spawn_clipboard_watcher();
         engine.spawn_display_watcher();
+        engine.spawn_auto_update_checker();
 
         Ok(engine)
     }
@@ -487,6 +489,28 @@ impl EngineState {
         });
     }
 
+    fn spawn_auto_update_checker(self: &Arc<Self>) {
+        let engine = self.clone();
+        tauri::async_runtime::spawn(async move {
+            tokio::time::sleep(Duration::from_secs(4)).await;
+            let enabled = engine.config.read().await.auto_check_updates;
+            if !enabled {
+                return;
+            }
+            match crate::updater::check_for_updates().await {
+                Ok(info) if info.update_available => {
+                    info!(
+                        "New Cross Remote version available: v{} (current v{})",
+                        info.latest_version, info.current_version
+                    );
+                    let _ = engine.app.emit("update-available", &info);
+                }
+                Ok(_) => debug!("Cross Remote is up to date"),
+                Err(err) => debug!("Background update check skipped: {}", err),
+            }
+        });
+    }
+
     async fn map_outgoing_key(&self, key: cross_remote_core::protocol::LogicalKey) -> cross_remote_core::protocol::LogicalKey {
         let cfg = self.config.read().await.smart_keymap.clone();
         let peer_os = self
@@ -585,7 +609,128 @@ impl EngineState {
         let identity = self.config.read().await.identity_keypair()?;
         let conn = connect_via_relay(relay_addr, room_code, false, &identity).await?;
         self.attach_connection(conn, true).await?;
-        Ok(self.session_snapshot.read().await.clone())
+        // Persist relay details on the saved device entry automatically
+        let snap = self.session_snapshot.read().await.clone();
+        if let Some(peer) = &snap.peer {
+            let mut cfg = self.config.write().await;
+            if let Some(sd) = cfg.saved_devices.iter_mut().find(|d| d.id == peer.device_id) {
+                sd.relay_server = Some(relay_addr.trim().to_string());
+                sd.relay_room_code = Some(room_code.trim().to_uppercase());
+                let _ = cfg.save();
+                let _ = self.app.emit("config-updated", &*cfg);
+            }
+        }
+        Ok(snap)
+    }
+
+    pub async fn save_device(&self, mut device: SavedDevice) -> Result<AppConfig> {
+        if device.id.trim().is_empty() {
+            device.id = Uuid::new_v4().to_string();
+        }
+        device.addresses = device
+            .addresses
+            .into_iter()
+            .map(|a| a.trim().to_string())
+            .filter(|a| !a.is_empty())
+            .collect();
+        let updated = {
+            let mut cfg = self.config.write().await;
+            // Replace exact entry on manual save/edit so user can intentionally remove/edit addresses
+            cfg.saved_devices.retain(|d| d.id != device.id);
+            cfg.saved_devices.insert(0, device);
+            cfg.save()?;
+            cfg.clone()
+        };
+        let _ = self.app.emit("config-updated", &updated);
+        Ok(updated)
+    }
+
+    pub async fn remove_saved_device(&self, id: &str) -> Result<AppConfig> {
+        let updated = {
+            let mut cfg = self.config.write().await;
+            cfg.remove_saved_device(id);
+            cfg.save()?;
+            cfg.clone()
+        };
+        let _ = self.app.emit("config-updated", &updated);
+        Ok(updated)
+    }
+
+    /// Smart one-click connect for any saved device:
+    /// 1) If online in live auto-discovery, uses wired-first smart endpoints.
+    /// 2) Otherwise tries saved addresses ordered by wired priority (USB/Ethernet > Wi-Fi > VPN).
+    /// 3) Finally falls back to the saved E2EE Relay room if configured.
+    pub async fn connect_saved_device(self: &Arc<Self>, id: &str) -> Result<SessionSnapshot> {
+        let saved = self
+            .config
+            .read()
+            .await
+            .saved_devices
+            .iter()
+            .find(|d| d.id == id)
+            .cloned()
+            .context("saved device not found")?;
+
+        // 1) Live discovery match (freshest wired/wireless IPs)
+        let peers = self.discovery.get_peers().await;
+        if peers.iter().any(|p| p.device_id == saved.id) {
+            if let Ok(snap) = self.connect_discovered_peer(&saved.id).await {
+                return Ok(snap);
+            }
+        }
+
+        // 2) Try saved addresses ordered by link priority
+        let (identity, prefer_wired, default_port) = {
+            let cfg = self.config.read().await;
+            (cfg.identity_keypair()?, cfg.prefer_wired, cfg.control_port)
+        };
+
+        let mut endpoints: Vec<DiscoveredEndpoint> = Vec::new();
+        for raw in &saved.addresses {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() || trimmed.starts_with("relay://") {
+                continue;
+            }
+            let (ip, port) = if let Some((host, p)) = trimmed.rsplit_once(':') {
+                (host.to_string(), p.parse::<u16>().unwrap_or(default_port))
+            } else {
+                (trimmed.to_string(), default_port)
+            };
+            let transport = ip
+                .parse::<std::net::Ipv4Addr>()
+                .map(|v4| classify_interface("", v4))
+                .unwrap_or(LinkTransport::Unknown);
+            endpoints.push(DiscoveredEndpoint {
+                ip,
+                port,
+                transport,
+                last_seen_ms: now_ms(),
+            });
+        }
+
+        let mut last_err: Option<anyhow::Error> = None;
+        if !endpoints.is_empty() {
+            match connect_smart(&endpoints, &identity, prefer_wired).await {
+                Ok(conn) => {
+                    self.attach_connection(conn, true).await?;
+                    return Ok(self.session_snapshot.read().await.clone());
+                }
+                Err(err) => {
+                    last_err = Some(err);
+                }
+            }
+        }
+
+        // 3) Fallback to saved E2EE Relay room if available
+        if let (Some(relay_addr), Some(room_code)) =
+            (saved.relay_server.as_deref(), saved.relay_room_code.as_deref())
+        {
+            if !relay_addr.trim().is_empty() && !room_code.trim().is_empty() {
+                return self.connect_via_relay_code(relay_addr, room_code).await;
+            }
+        }
+
+        Err(last_err.unwrap_or_else(|| anyhow::anyhow!("device is offline or unreachable")))
     }
 
     pub async fn start_relay_hosting(self: &Arc<Self>) -> Result<()> {
@@ -846,6 +991,57 @@ impl EngineState {
                     .await
                     .update_placements(placements_clone);
             }
+        }
+
+        // Automatically record/update this peer in Saved Devices so it stays accessible
+        // for one-click reconnect (even when offline or across subnets).
+        {
+            let mut addrs = Vec::new();
+            if !remote_addr.starts_with("relay://") {
+                addrs.push(remote_addr.clone());
+            }
+            if let Some(disc) = self
+                .discovery
+                .get_peers()
+                .await
+                .into_iter()
+                .find(|p| p.device_id == peer_profile.device_id)
+            {
+                for ep in disc.endpoints {
+                    let full = format!("{}:{}", ep.ip, ep.port);
+                    if !addrs.contains(&full) {
+                        addrs.push(full);
+                    }
+                }
+            }
+            let updated_cfg = {
+                let mut cfg = self.config.write().await;
+                let existing_name = cfg
+                    .saved_devices
+                    .iter()
+                    .find(|d| d.id == peer_profile.device_id)
+                    .map(|d| d.name.clone());
+                let existing_pinned = cfg
+                    .saved_devices
+                    .iter()
+                    .find(|d| d.id == peer_profile.device_id)
+                    .map(|d| d.pinned)
+                    .unwrap_or(false);
+                cfg.upsert_saved_device(SavedDevice {
+                    id: peer_profile.device_id.clone(),
+                    name: existing_name.unwrap_or_else(|| peer_profile.name.clone()),
+                    os: peer_profile.os,
+                    addresses: addrs,
+                    relay_server: None,
+                    relay_room_code: None,
+                    public_key_b64: Some(peer_pub_b64.clone()),
+                    pinned: existing_pinned,
+                    last_connected_ms: now_ms(),
+                });
+                let _ = cfg.save();
+                cfg.clone()
+            };
+            let _ = self.app.emit("config-updated", &updated_cfg);
         }
 
         // Set up full-duplex message channels

@@ -95,6 +95,38 @@ export interface TrustedPeer {
   last_known_ips: string[];
 }
 
+export interface SavedDevice {
+  id: string;
+  name: string;
+  os: OsType;
+  addresses: string[];
+  relay_server: string | null;
+  relay_room_code: string | null;
+  public_key_b64: string | null;
+  pinned: boolean;
+  last_connected_ms: number;
+}
+
+export interface UpdateInfo {
+  current_version: string;
+  latest_version: string;
+  update_available: boolean;
+  release_url: string;
+  release_notes: string;
+  asset_name: string | null;
+  download_url: string | null;
+  asset_size: number | null;
+  expected_sha256: string | null;
+}
+
+export interface UpdateProgress {
+  stage: "downloading" | "verifying" | "installing" | "restarting" | "error";
+  downloaded_bytes: number;
+  total_bytes: number;
+  percent: number;
+  message: string;
+}
+
 export interface RemoteVideoConfig {
   display_index: number;
   target_fps: number;
@@ -114,12 +146,14 @@ export interface AppConfig {
   relay_room_code: string;
   prefer_wired: boolean;
   auto_reconnect: boolean;
+  auto_check_updates: boolean;
   clipboard_sync_enabled: boolean;
   download_dir: string;
   smart_keymap: SmartKeyMapConfig;
   edge_switch: EdgeSwitchConfig;
   placements: PeerPlacement[];
   trusted_peers: TrustedPeer[];
+  saved_devices: SavedDevice[];
   remote_video: RemoteVideoConfig;
 }
 
