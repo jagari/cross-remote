@@ -1,0 +1,80 @@
+name: Build & Release Cross Remote
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  workflow_dispatch:
+
+jobs:
+  build:
+    permissions:
+      contents: write
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: windows-latest
+            args: ""
+            label: windows-x64
+          - platform: macos-latest
+            args: "--target aarch64-apple-darwin"
+            label: macos-arm64
+          - platform: macos-latest
+            args: "--target x86_64-apple-darwin"
+            label: macos-x64
+
+    runs-on: ${{ matrix.platform }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.label == 'macos-arm64' && 'aarch64-apple-darwin' || matrix.label == 'macos-x64' && 'x86_64-apple-darwin' || 'x86_64-pc-windows-msvc' }}
+
+      - name: Rust cache
+        uses: swatinem/rust-cache@v2
+
+      - name: Install frontend dependencies
+        run: npm ci
+
+      - name: Run Rust unit & integration tests
+        run: cargo test --workspace
+
+      - name: Build Tauri App & Publish Release Assets
+        uses: tauri-apps/tauri-action@v0
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        with:
+          tagName: v__VERSION__
+          releaseName: "Cross Remote v__VERSION__"
+          releaseBody: |
+            ## Cross Remote v__VERSION__
+            macOS ↔ Windows seamless mouse/keyboard sharing (Universal Control style) & encrypted remote desktop (Jump Desktop style).
+
+            ### Downloads
+            - **Windows (64-bit):** Download the `.exe` (NSIS installer) or `.msi` installer below.
+            - **macOS (Apple Silicon / Intel):** Download the `.dmg` installer below.
+          releaseDraft: false
+          prerelease: false
+          args: ${{ matrix.args }}
+
+      - name: Build Relay Server binary
+        run: cargo build --release -p cross-remote-relay
+
+      - name: Upload Relay Server artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: cross-remote-relay-${{ matrix.label }}
+          path: |
+            target/release/cross-remote-relay
+            target/release/cross-remote-relay.exe
+          if-no-files-found: ignore

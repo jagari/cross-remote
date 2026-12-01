@@ -1,0 +1,112 @@
+import { invoke } from "@tauri-apps/api/core";
+import { listen, type UnlistenFn } from "@tauri-apps/api/event";
+import type {
+  AppConfig,
+  EdgeDirection,
+  LocalStatus,
+  MouseButton,
+  PermissionStatus,
+  RemoteVideoConfig,
+  SessionSnapshot,
+  TransferItem,
+} from "./types";
+
+export function isTauriRuntime(): boolean {
+  return typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
+}
+
+export const api = {
+  getStatus: () => invoke<LocalStatus>("get_status"),
+  connectPeer: (deviceId: string) =>
+    invoke<SessionSnapshot>("connect_peer", { deviceId }),
+  connectManualIp: (address: string) =>
+    invoke<SessionSnapshot>("connect_manual_ip", { address }),
+  connectRelay: (relayAddr: string, roomCode: string) =>
+    invoke<SessionSnapshot>("connect_relay", { relayAddr, roomCode }),
+  startRelayHost: () => invoke<void>("start_relay_host"),
+  stopRelayHost: () => invoke<void>("stop_relay_host"),
+  disconnectPeer: () => invoke<void>("disconnect_peer"),
+  respondPairing: (requestId: string, accepted: boolean) =>
+    invoke<void>("respond_pairing", { requestId, accepted }),
+  forceSwitchToPeer: (edge: EdgeDirection) =>
+    invoke<void>("force_switch_to_peer", { edge }),
+  reclaimCursor: () => invoke<void>("reclaim_cursor"),
+  updateConfig: (config: AppConfig) =>
+    invoke<AppConfig>("update_config", { config }),
+  untrustPeer: (deviceId: string) =>
+    invoke<AppConfig>("untrust_peer", { deviceId }),
+  startRemoteDesktop: (config: RemoteVideoConfig) =>
+    invoke<void>("start_remote_desktop", { config }),
+  updateRemoteVideo: (config: RemoteVideoConfig) =>
+    invoke<void>("update_remote_video", { config }),
+  stopRemoteDesktop: () => invoke<void>("stop_remote_desktop"),
+  sendRemoteMouseAbs: (xNorm: number, yNorm: number, displayIndex: number) =>
+    invoke<void>("send_remote_mouse_abs", { xNorm, yNorm, displayIndex }),
+  sendRemoteMouseButton: (button: MouseButton, pressed: boolean) =>
+    invoke<void>("send_remote_mouse_button", { button, pressed }),
+  sendRemoteScroll: (dx: number, dy: number) =>
+    invoke<void>("send_remote_scroll", { dx, dy }),
+  sendRemoteKey: (domCode: string, pressed: boolean) =>
+    invoke<void>("send_remote_key", { domCode, pressed }),
+  sendSpecialCombo: (combo: string) =>
+    invoke<void>("send_special_combo", { combo }),
+  sendFile: (filePath: string) =>
+    invoke<TransferItem>("send_file", { filePath }),
+  getPermissions: () => invoke<PermissionStatus>("get_permissions"),
+  openPermissionPanel: (kind: "accessibility" | "screen_recording") =>
+    invoke<void>("open_permission_panel", { kind }),
+  listenEvent: <T>(name: string, cb: (payload: T) => void): Promise<UnlistenFn> =>
+    listen<T>(name, (ev) => cb(ev.payload)),
+};
+
+export function transportBadgeStyle(transport: string): {
+  label: string;
+  className: string;
+  isWired: boolean;
+} {
+  switch (transport) {
+    case "usb_direct":
+      return {
+        label: "USB / Thunderbolt Direct",
+        className: "bg-emerald-50 text-emerald-700 border-emerald-200",
+        isWired: true,
+      };
+    case "ethernet":
+      return {
+        label: "Wired Ethernet",
+        className: "bg-emerald-50 text-emerald-700 border-emerald-200",
+        isWired: true,
+      };
+    case "wifi":
+      return {
+        label: "Wi-Fi",
+        className: "bg-blue-50 text-blue-700 border-blue-200",
+        isWired: false,
+      };
+    case "vpn":
+      return {
+        label: "VPN / Mesh",
+        className: "bg-violet-50 text-violet-700 border-violet-200",
+        isWired: false,
+      };
+    case "relay":
+      return {
+        label: "Cloud Relay (E2EE)",
+        className: "bg-amber-50 text-amber-700 border-amber-200",
+        isWired: false,
+      };
+    default:
+      return {
+        label: "LAN",
+        className: "bg-slate-100 text-slate-700 border-slate-200",
+        isWired: false,
+      };
+  }
+}
+
+export function formatBytes(bytes: number): string {
+  if (bytes === 0) return "0 B";
+  const units = ["B", "KB", "MB", "GB"];
+  const i = Math.min(Math.floor(Math.log(bytes) / Math.log(1024)), units.length - 1);
+  return `${(bytes / Math.pow(1024, i)).toFixed(i === 0 ? 0 : 1)} ${units[i]}`;
+}

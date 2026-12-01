@@ -1,0 +1,25 @@
+[package]
+name = "cross-remote-core"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+tokio.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+bincode.workspace = true
+x25519-dalek.workspace = true
+chacha20poly1305.workspace = true
+sha2.workspace = true
+hkdf.workspace = true
+rand.workspace = true
+uuid.workspace = true
+if-addrs.workspace = true
+socket2.workspace = true
+hostname.workspace = true
+directories.workspace = true
+thiserror.workspace = true
+anyhow.workspace = true
+tracing.workspace = true
+base64.workspace = true
+bytes.workspace = true

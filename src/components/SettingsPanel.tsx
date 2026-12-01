@@ -1,0 +1,277 @@
+import React, { useState } from "react";
+import {
+  CheckCircle2,
+  ExternalLink,
+  Keyboard,
+  Network,
+  RefreshCw,
+  ShieldAlert,
+  ShieldCheck,
+  Trash2,
+} from "lucide-react";
+import type { AppConfig, PermissionStatus } from "../types";
+
+interface SettingsPanelProps {
+  config: AppConfig;
+  permissions: PermissionStatus;
+  onUpdateConfig: (cfg: AppConfig) => Promise<void>;
+  onUntrustPeer: (deviceId: string) => Promise<void>;
+  onRefreshPermissions: () => Promise<void>;
+  onOpenPermissionSettings: (kind: "accessibility" | "screen_recording") => Promise<void>;
+}
+
+export const SettingsPanel: React.FC<SettingsPanelProps> = ({
+  config,
+  permissions,
+  onUpdateConfig,
+  onUntrustPeer,
+  onRefreshPermissions,
+  onOpenPermissionSettings,
+}) => {
+  const [deviceName, setDeviceName] = useState(config.device_name);
+  const [relayServer, setRelayServer] = useState(config.relay_server_addr);
+  const [savedNotice, setSavedNotice] = useState(false);
+
+  const saveGeneral = async () => {
+    await onUpdateConfig({
+      ...config,
+      device_name: deviceName.trim() || config.device_name,
+      relay_server_addr: relayServer.trim() || config.relay_server_addr,
+    });
+    setSavedNotice(true);
+    setTimeout(() => setSavedNotice(false), 1800);
+  };
+
+  return (
+    <div className="space-y-6 max-w-4xl mx-auto">
+      <div>
+        <h2 className="text-2xl font-semibold tracking-tight text-slate-900">
+          Settings & Permissions
+        </h2>
+        <p className="text-sm text-slate-500 mt-1">
+          Configure OS permissions, Mac ↔ Windows smart keyboard mapping, wired priority, and trusted devices.
+        </p>
+      </div>
+
+      {/* Permissions Diagnostic Card */}
+      <section className="apple-card p-5 space-y-4">
+        <div className="flex items-center justify-between">
+          <div className="flex items-center gap-2">
+            <ShieldCheck className="w-4 h-4 text-blue-600" />
+            <h3 className="text-sm font-semibold text-slate-900">
+              System Permissions ({permissions.platform === "macos" ? "macOS" : "Windows"})
+            </h3>
+          </div>
+          <button
+            onClick={onRefreshPermissions}
+            className="text-xs font-medium text-slate-600 hover:text-slate-900 flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg border border-slate-200 cursor-pointer"
+          >
+            <RefreshCw className="w-3.5 h-3.5" />
+            Recheck
+          </button>
+        </div>
+
+        <p className="text-xs text-slate-500">{permissions.notes}</p>
+
+        <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+          <PermissionRow
+            title="Accessibility (Mouse & Keyboard Control)"
+            granted={permissions.accessibility_granted}
+            showOpen={permissions.platform === "macos"}
+            onOpen={() => onOpenPermissionSettings("accessibility")}
+          />
+          <PermissionRow
+            title="Screen Recording (Remote Desktop Streaming)"
+            granted={permissions.screen_recording_granted}
+            showOpen={permissions.platform === "macos"}
+            onOpen={() => onOpenPermissionSettings("screen_recording")}
+          />
+        </div>
+      </section>
+
+      {/* Smart Keymap & Behavior */}
+      <section className="apple-card p-5 space-y-4">
+        <div className="flex items-center gap-2">
+          <Keyboard className="w-4 h-4 text-blue-600" />
+          <h3 className="text-sm font-semibold text-slate-900">
+            Keyboard, Clipboard & Link Behavior
+          </h3>
+        </div>
+
+        <ToggleRow
+          title="Smart macOS ⌘ Command ↔ Windows Ctrl Swap"
+          description="Automatically map ⌘C / ⌘V / ⌘Z on Mac to Ctrl+C / Ctrl+V / Ctrl+Z on Windows (and vice versa)."
+          checked={config.smart_keymap.swap_cmd_ctrl_across_os}
+          onChange={(v) =>
+            onUpdateConfig({
+              ...config,
+              smart_keymap: { ...config.smart_keymap, swap_cmd_ctrl_across_os: v },
+            })
+          }
+        />
+
+        <ToggleRow
+          title="Prioritize Wired Connections (USB-C / Thunderbolt / Ethernet)"
+          description="Automatically choose direct wired routes over Wi-Fi whenever a cable is plugged in."
+          checked={config.prefer_wired}
+          onChange={(v) => onUpdateConfig({ ...config, prefer_wired: v })}
+        />
+
+        <ToggleRow
+          title="Universal Clipboard Synchronization"
+          description="Automatically sync copied text and images between connected computers."
+          checked={config.clipboard_sync_enabled}
+          onChange={(v) => onUpdateConfig({ ...config, clipboard_sync_enabled: v })}
+        />
+
+        <ToggleRow
+          title="Auto-Reconnect Trusted Devices"
+          description="Reconnect seamlessly without prompts whenever a previously paired device comes online."
+          checked={config.auto_reconnect}
+          onChange={(v) => onUpdateConfig({ ...config, auto_reconnect: v })}
+        />
+      </section>
+
+      {/* Identity & Network */}
+      <section className="apple-card p-5 space-y-4">
+        <div className="flex items-center gap-2">
+          <Network className="w-4 h-4 text-blue-600" />
+          <h3 className="text-sm font-semibold text-slate-900">Device Identity & Relay Server</h3>
+        </div>
+
+        <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+          <div>
+            <label className="text-xs font-medium text-slate-700">Device Display Name</label>
+            <input
+              type="text"
+              value={deviceName}
+              onChange={(e) => setDeviceName(e.target.value)}
+              className="mt-1.5 w-full px-3 py-2 rounded-xl border border-slate-200 text-xs bg-slate-50/50 focus:outline-none focus:border-blue-500"
+            />
+          </div>
+          <div>
+            <label className="text-xs font-medium text-slate-700">
+              Default Relay Server (host:port)
+            </label>
+            <input
+              type="text"
+              value={relayServer}
+              onChange={(e) => setRelayServer(e.target.value)}
+              className="mt-1.5 w-full px-3 py-2 rounded-xl border border-slate-200 text-xs font-mono-code bg-slate-50/50 focus:outline-none focus:border-blue-500"
+            />
+          </div>
+        </div>
+
+        <div className="flex items-center justify-end gap-3">
+          {savedNotice && (
+            <span className="text-xs text-emerald-600 font-medium">Saved!</span>
+          )}
+          <button
+            onClick={saveGeneral}
+            className="px-4 py-2 rounded-xl bg-slate-900 hover:bg-slate-800 text-white text-xs font-semibold transition cursor-pointer"
+          >
+            Save Changes
+          </button>
+        </div>
+      </section>
+
+      {/* Trusted Devices */}
+      <section className="apple-card p-5 space-y-3">
+        <h3 className="text-sm font-semibold text-slate-900">
+          Trusted Devices ({config.trusted_peers.length})
+        </h3>
+        {config.trusted_peers.length === 0 ? (
+          <p className="text-xs text-slate-500">
+            No trusted devices yet. Pair with a computer once to enable instant zero-click connections.
+          </p>
+        ) : (
+          <div className="space-y-2">
+            {config.trusted_peers.map((tp) => (
+              <div
+                key={tp.device_id}
+                className="flex items-center justify-between px-3.5 py-2.5 rounded-xl bg-slate-50 border border-slate-200/70"
+              >
+                <div>
+                  <div className="text-xs font-semibold text-slate-800">
+                    {tp.name}{" "}
+                    <span className="text-[11px] font-normal text-slate-500 capitalize">
+                      ({tp.os})
+                    </span>
+                  </div>
+                  <div className="font-mono-code text-[10px] text-slate-400 truncate max-w-md">
+                    Key: {tp.public_key_b64.slice(0, 24)}…
+                  </div>
+                </div>
+                <button
+                  onClick={() => onUntrustPeer(tp.device_id)}
+                  className="text-slate-400 hover:text-red-600 p-1.5 rounded-lg hover:bg-red-50 transition cursor-pointer"
+                  title="Remove trust"
+                >
+                  <Trash2 className="w-4 h-4" />
+                </button>
+              </div>
+            ))}
+          </div>
+        )}
+      </section>
+    </div>
+  );
+};
+
+const PermissionRow: React.FC<{
+  title: string;
+  granted: boolean;
+  showOpen: boolean;
+  onOpen: () => void;
+}> = ({ title, granted, showOpen, onOpen }) => (
+  <div
+    className={`p-3.5 rounded-xl border flex items-center justify-between gap-2 ${
+      granted
+        ? "bg-emerald-50/60 border-emerald-200/70"
+        : "bg-amber-50/70 border-amber-200"
+    }`}
+  >
+    <div className="flex items-center gap-2.5">
+      {granted ? (
+        <CheckCircle2 className="w-4 h-4 text-emerald-600 shrink-0" />
+      ) : (
+        <ShieldAlert className="w-4 h-4 text-amber-600 shrink-0" />
+      )}
+      <div>
+        <div className="text-xs font-semibold text-slate-800">{title}</div>
+        <div className={`text-[11px] ${granted ? "text-emerald-700" : "text-amber-700"}`}>
+          {granted ? "Granted" : "Action required"}
+        </div>
+      </div>
+    </div>
+    {!granted && showOpen && (
+      <button
+        onClick={onOpen}
+        className="px-2.5 py-1.5 rounded-lg bg-white border border-amber-300 text-amber-800 hover:bg-amber-100 text-[11px] font-semibold flex items-center gap-1 cursor-pointer shrink-0"
+      >
+        Open Settings
+        <ExternalLink className="w-3 h-3" />
+      </button>
+    )}
+  </div>
+);
+
+const ToggleRow: React.FC<{
+  title: string;
+  description: string;
+  checked: boolean;
+  onChange: (val: boolean) => void;
+}> = ({ title, description, checked, onChange }) => (
+  <label className="flex items-center justify-between gap-4 py-1 cursor-pointer">
+    <div>
+      <div className="text-xs font-semibold text-slate-800">{title}</div>
+      <div className="text-[11px] text-slate-500">{description}</div>
+    </div>
+    <input
+      type="checkbox"
+      checked={checked}
+      onChange={(e) => onChange(e.target.checked)}
+      className="w-4 h-4 accent-blue-600 cursor-pointer shrink-0"
+    />
+  </label>
+);

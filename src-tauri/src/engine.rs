@@ -1,0 +1,1459 @@
+use anyhow::{bail, Context, Result};
+use base64::Engine as _;
+use cross_remote_core::config::{AppConfig, TrustedPeer};
+use cross_remote_core::discovery::{
+    list_local_interfaces, now_ms, DiscoveredPeer, DiscoveryService, LocalInterfaceInfo,
+};
+use cross_remote_core::keymap::translate_key_for_peer;
+use cross_remote_core::layout::{
+    compute_entry_coordinates, EdgeSwitchDetector, PeerPlacement, ScreenBounds,
+};
+use cross_remote_core::network::{accept_encrypted, connect_direct_addr, connect_smart, EstablishedConnection};
+use cross_remote_core::protocol::{
+    ClipboardPayload, DeviceProfile, EdgeDirection, FileChunk, FileTransferOffer, InputEvent,
+    LinkTransport, Message, OsType, RemoteVideoConfig, PROTOCOL_VERSION,
+};
+use cross_remote_core::relay::connect_via_relay;
+use cross_remote_native::clipboard::ClipboardBridge;
+use cross_remote_native::encoder::AdaptiveFrameEncoder;
+use cross_remote_native::{
+    capture_display, check_permissions, get_cursor_position, inject_input, list_displays,
+    set_cursor_visible, start_input_hook, warp_cursor, CapturedLocalInput, PermissionStatus,
+};
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use std::collections::{HashMap, VecDeque};
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+use tauri::{AppHandle, Emitter};
+use tokio::fs::{self, File};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::TcpListener;
+use tokio::sync::{mpsc, oneshot, Mutex, RwLock};
+use tracing::{debug, error, info, warn};
+use uuid::Uuid;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SessionSnapshot {
+    pub connected: bool,
+    pub peer: Option<DeviceProfile>,
+    pub remote_addr: Option<String>,
+    pub transport: Option<LinkTransport>,
+    pub transport_label: String,
+    pub is_wired: bool,
+    pub rtt_ms: Option<u32>,
+    pub sas_pin: Option<String>,
+    pub controlling_peer: bool,
+    pub peer_controlling_us: bool,
+    pub remote_desktop_active: bool,
+    pub relay_hosting: bool,
+}
+
+impl Default for SessionSnapshot {
+    fn default() -> Self {
+        Self {
+            connected: false,
+            peer: None,
+            remote_addr: None,
+            transport: None,
+            transport_label: "Disconnected".into(),
+            is_wired: false,
+            rtt_ms: None,
+            sas_pin: None,
+            controlling_peer: false,
+            peer_controlling_us: false,
+            remote_desktop_active: false,
+            relay_hosting: false,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PairingPrompt {
+    pub request_id: String,
+    pub peer_name: String,
+    pub peer_os: OsType,
+    pub peer_device_id: String,
+    pub remote_addr: String,
+    pub transport: LinkTransport,
+    pub sas_pin: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RemoteFrameEvent {
+    pub seq: u64,
+    pub display_index: u32,
+    pub width: u32,
+    pub height: u32,
+    pub timestamp_ms: u64,
+    pub jpeg_b64: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ClipboardHistoryItem {
+    pub id: String,
+    pub direction: String, // "sent" | "received"
+    pub kind: String,      // "text" | "image"
+    pub preview: String,
+    pub timestamp_ms: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TransferItem {
+    pub transfer_id: String,
+    pub file_name: String,
+    pub direction: String, // "upload" | "download"
+    pub total_bytes: u64,
+    pub transferred_bytes: u64,
+    pub status: String, // "pending" | "transferring" | "completed" | "failed"
+    pub saved_path: Option<String>,
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LocalStatus {
+    pub profile: DeviceProfile,
+    pub interfaces: Vec<LocalInterfaceInfo>,
+    pub permissions: PermissionStatus,
+    pub config: AppConfig,
+    pub session: SessionSnapshot,
+    pub discovered_peers: Vec<DiscoveredPeer>,
+    pub clipboard_history: Vec<ClipboardHistoryItem>,
+    pub transfers: Vec<TransferItem>,
+}
+
+struct ActiveSessionHandle {
+    tx: mpsc::Sender<Message>,
+    shutdown_tx: Option<oneshot::Sender<()>>,
+}
+
+struct IncomingFileState {
+    file: File,
+    path: PathBuf,
+    total_bytes: u64,
+    received_bytes: u64,
+    expected_sha256: String,
+    hasher: Sha256,
+}
+
+struct OutgoingFileState {
+    path: PathBuf,
+    total_bytes: u64,
+}
+
+pub struct EngineState {
+    pub app: AppHandle,
+    pub config: Arc<RwLock<AppConfig>>,
+    pub local_profile: Arc<RwLock<DeviceProfile>>,
+    pub discovery: Arc<DiscoveryService>,
+    pub session_snapshot: Arc<RwLock<SessionSnapshot>>,
+    active_session: Arc<Mutex<Option<ActiveSessionHandle>>>,
+    pending_pairings: Arc<Mutex<HashMap<String, oneshot::Sender<bool>>>>,
+    input_grabbed: Arc<AtomicBool>,
+    edge_detector: Arc<Mutex<EdgeSwitchDetector>>,
+    clipboard_bridge: Arc<Mutex<ClipboardBridge>>,
+    clipboard_history: Arc<RwLock<VecDeque<ClipboardHistoryItem>>>,
+    transfers: Arc<RwLock<HashMap<String, TransferItem>>>,
+    incoming_files: Arc<Mutex<HashMap<String, IncomingFileState>>>,
+    outgoing_files: Arc<Mutex<HashMap<String, OutgoingFileState>>>,
+    remote_capture_stop: Arc<Mutex<Option<oneshot::Sender<()>>>>,
+    remote_video_cfg: Arc<RwLock<RemoteVideoConfig>>,
+    relay_host_stop: Arc<Mutex<Option<oneshot::Sender<()>>>>,
+    peer_entry_edge: Arc<Mutex<Option<EdgeDirection>>>,
+}
+
+impl EngineState {
+    pub fn initialize(app: AppHandle) -> Result<Arc<Self>> {
+        let config = AppConfig::load_or_create().unwrap_or_else(|_| AppConfig::generate_default());
+        let keypair = config.identity_keypair()?;
+        let displays = list_displays();
+        let bounds = ScreenBounds::from_displays(&displays);
+
+        let profile = DeviceProfile {
+            device_id: config.device_id.clone(),
+            name: config.device_name.clone(),
+            os: OsType::current(),
+            protocol_version: PROTOCOL_VERSION,
+            displays: displays.clone(),
+            control_port: config.control_port,
+            public_key_b64: keypair.public_key_b64(),
+        };
+
+        let local_profile = Arc::new(RwLock::new(profile));
+        let discovery_port = config.discovery_port;
+        let discovery = Arc::new(tauri::async_runtime::block_on(async {
+            DiscoveryService::start(local_profile.clone(), discovery_port)
+        })?);
+
+        let edge_detector = Arc::new(Mutex::new(EdgeSwitchDetector::new(
+            bounds,
+            config.placements.clone(),
+            config.edge_switch.clone(),
+        )));
+
+        let remote_video_cfg = Arc::new(RwLock::new(config.remote_video.clone()));
+
+        let engine = Arc::new(Self {
+            app,
+            config: Arc::new(RwLock::new(config)),
+            local_profile,
+            discovery,
+            session_snapshot: Arc::new(RwLock::new(SessionSnapshot::default())),
+            active_session: Arc::new(Mutex::new(None)),
+            pending_pairings: Arc::new(Mutex::new(HashMap::new())),
+            input_grabbed: Arc::new(AtomicBool::new(false)),
+            edge_detector,
+            clipboard_bridge: Arc::new(Mutex::new(ClipboardBridge::new())),
+            clipboard_history: Arc::new(RwLock::new(VecDeque::with_capacity(30))),
+            transfers: Arc::new(RwLock::new(HashMap::new())),
+            incoming_files: Arc::new(Mutex::new(HashMap::new())),
+            outgoing_files: Arc::new(Mutex::new(HashMap::new())),
+            remote_capture_stop: Arc::new(Mutex::new(None)),
+            remote_video_cfg,
+            relay_host_stop: Arc::new(Mutex::new(None)),
+            peer_entry_edge: Arc::new(Mutex::new(None)),
+        });
+
+        engine.spawn_discovery_forwarder();
+        engine.spawn_tcp_listener();
+        engine.spawn_input_hook_loop();
+        engine.spawn_clipboard_watcher();
+
+        Ok(engine)
+    }
+
+    fn emit_session(&self, snap: &SessionSnapshot) {
+        let _ = self.app.emit("session-updated", snap);
+    }
+
+    fn emit_transfers(&self, list: Vec<TransferItem>) {
+        let _ = self.app.emit("transfers-updated", list);
+    }
+
+    async fn push_clipboard_history(&self, direction: &str, kind: &str, preview: String) {
+        let item = ClipboardHistoryItem {
+            id: Uuid::new_v4().to_string(),
+            direction: direction.into(),
+            kind: kind.into(),
+            preview,
+            timestamp_ms: now_ms(),
+        };
+        let list = {
+            let mut q = self.clipboard_history.write().await;
+            q.push_front(item);
+            while q.len() > 25 {
+                q.pop_back();
+            }
+            q.iter().cloned().collect::<Vec<_>>()
+        };
+        let _ = self.app.emit("clipboard-updated", list);
+    }
+
+    fn spawn_discovery_forwarder(self: &Arc<Self>) {
+        let engine = self.clone();
+        let mut rx = self.discovery.subscribe();
+        tauri::async_runtime::spawn(async move {
+            let mut last_auto_attempt = Instant::now() - Duration::from_secs(30);
+            while let Ok(peers) = rx.recv().await {
+                let _ = engine.app.emit("peers-updated", &peers);
+
+                // Zero-click auto-reconnect for previously trusted devices
+                let connected = engine.session_snapshot.read().await.connected;
+                if !connected && last_auto_attempt.elapsed() >= Duration::from_secs(10) {
+                    let (auto_reconnect, trusted_ids): (bool, Vec<(String, String)>) = {
+                        let cfg = engine.config.read().await;
+                        (
+                            cfg.auto_reconnect,
+                            cfg.trusted_peers
+                                .iter()
+                                .map(|p| (p.device_id.clone(), p.public_key_b64.clone()))
+                                .collect(),
+                        )
+                    };
+                    if auto_reconnect {
+                        if let Some(target) = peers.iter().find(|p| {
+                            trusted_ids
+                                .iter()
+                                .any(|(id, pk)| id == &p.device_id && pk == &p.public_key_b64)
+                        }) {
+                            last_auto_attempt = Instant::now();
+                            let dev_id = target.device_id.clone();
+                            let eng = engine.clone();
+                            tauri::async_runtime::spawn(async move {
+                                info!("Auto-reconnecting to trusted peer {}", dev_id);
+                                let _ = eng.connect_discovered_peer(&dev_id).await;
+                            });
+                        }
+                    }
+                }
+            }
+        });
+    }
+
+    fn spawn_tcp_listener(self: &Arc<Self>) {
+        let engine = self.clone();
+        tauri::async_runtime::spawn(async move {
+            let port = engine.config.read().await.control_port;
+            let bind_addr = format!("0.0.0.0:{}", port);
+            let listener = match TcpListener::bind(&bind_addr).await {
+                Ok(l) => {
+                    info!("Cross Remote control listener bound on {}", bind_addr);
+                    l
+                }
+                Err(err) => {
+                    error!("Failed to bind TCP listener on {}: {}", bind_addr, err);
+                    return;
+                }
+            };
+
+            loop {
+                match listener.accept().await {
+                    Ok((stream, peer_addr)) => {
+                        let eng = engine.clone();
+                        tauri::async_runtime::spawn(async move {
+                            let identity = match eng.config.read().await.identity_keypair() {
+                                Ok(id) => id,
+                                Err(_) => return,
+                            };
+                            match accept_encrypted(stream, peer_addr, &identity).await {
+                                Ok(conn) => {
+                                    if let Err(err) = eng.attach_connection(conn, false).await {
+                                        warn!("Incoming session ended: {}", err);
+                                    }
+                                }
+                                Err(err) => {
+                                    warn!("Failed incoming handshake from {}: {}", peer_addr, err);
+                                }
+                            }
+                        });
+                    }
+                    Err(err) => {
+                        warn!("TCP accept error: {}", err);
+                        tokio::time::sleep(Duration::from_millis(200)).await;
+                    }
+                }
+            }
+        });
+    }
+
+    fn spawn_input_hook_loop(self: &Arc<Self>) {
+        let (sync_tx, sync_rx) = std::sync::mpsc::sync_channel::<CapturedLocalInput>(512);
+        if let Err(err) = start_input_hook(self.input_grabbed.clone(), sync_tx) {
+            warn!("Could not start OS input hook: {}", err);
+            return;
+        }
+
+        let (async_tx, mut async_rx) = mpsc::channel::<CapturedLocalInput>(512);
+        std::thread::Builder::new()
+            .name("cross-remote-input-bridge".into())
+            .spawn(move || {
+                while let Ok(ev) = sync_rx.recv() {
+                    if async_tx.blocking_send(ev).is_err() {
+                        break;
+                    }
+                }
+            })
+            .ok();
+
+        let engine = self.clone();
+        tauri::async_runtime::spawn(async move {
+            while let Some(ev) = async_rx.recv().await {
+                match ev {
+                    CapturedLocalInput::LocalCursorPos { x, y } => {
+                        let trigger = {
+                            let mut det = engine.edge_detector.lock().await;
+                            det.evaluate(x, y, Instant::now())
+                        };
+                        if let Some(t) = trigger {
+                            engine.hand_off_cursor_to_peer(t.edge, t.edge_pos_norm).await;
+                        }
+                    }
+                    CapturedLocalInput::MouseMoveRel { dx, dy } => {
+                        engine
+                            .send_to_peer(Message::Input(InputEvent::MouseMoveRel { dx, dy }))
+                            .await;
+                    }
+                    CapturedLocalInput::MouseButton { button, pressed } => {
+                        engine
+                            .send_to_peer(Message::Input(InputEvent::MouseButton {
+                                button,
+                                pressed,
+                            }))
+                            .await;
+                    }
+                    CapturedLocalInput::MouseScroll { dx, dy, smooth } => {
+                        engine
+                            .send_to_peer(Message::Input(InputEvent::MouseScroll {
+                                dx,
+                                dy,
+                                smooth,
+                            }))
+                            .await;
+                    }
+                    CapturedLocalInput::Key { key, pressed } => {
+                        let mapped = engine.map_outgoing_key(key).await;
+                        engine
+                            .send_to_peer(Message::Input(InputEvent::Key {
+                                key: mapped,
+                                pressed,
+                            }))
+                            .await;
+                    }
+                    CapturedLocalInput::EmergencyRelease => {
+                        engine.reclaim_local_cursor(None).await;
+                    }
+                }
+            }
+        });
+    }
+
+    fn spawn_clipboard_watcher(self: &Arc<Self>) {
+        let engine = self.clone();
+        tauri::async_runtime::spawn(async move {
+            let mut interval = tokio::time::interval(Duration::from_millis(500));
+            loop {
+                interval.tick().await;
+                let enabled = engine.config.read().await.clipboard_sync_enabled;
+                if !enabled {
+                    continue;
+                }
+                let connected = engine.session_snapshot.read().await.connected;
+                if !connected {
+                    continue;
+                }
+
+                let changed = {
+                    let mut bridge = engine.clipboard_bridge.lock().await;
+                    bridge.poll_change().ok().flatten()
+                };
+
+                if let Some(payload) = changed {
+                    let (kind, preview) = match &payload {
+                        ClipboardPayload::Text(s) => {
+                            let p = s.chars().take(120).collect::<String>();
+                            ("text", p)
+                        }
+                        ClipboardPayload::ImagePng { width, height, .. } => {
+                            ("image", format!("Image {}×{} px", width, height))
+                        }
+                    };
+                    engine.send_to_peer(Message::Clipboard(payload)).await;
+                    engine.push_clipboard_history("sent", kind, preview).await;
+                }
+            }
+        });
+    }
+
+    async fn map_outgoing_key(&self, key: cross_remote_core::protocol::LogicalKey) -> cross_remote_core::protocol::LogicalKey {
+        let cfg = self.config.read().await.smart_keymap.clone();
+        let peer_os = self
+            .session_snapshot
+            .read()
+            .await
+            .peer
+            .as_ref()
+            .map(|p| p.os)
+            .unwrap_or(OsType::current());
+        translate_key_for_peer(key, OsType::current(), peer_os, &cfg)
+    }
+
+    pub async fn hand_off_cursor_to_peer(&self, edge: EdgeDirection, edge_pos_norm: f64) {
+        let connected = self.session_snapshot.read().await.connected;
+        if !connected {
+            return;
+        }
+        self.input_grabbed.store(true, Ordering::SeqCst);
+        set_cursor_visible(false);
+        self.send_to_peer(Message::EnterScreen {
+            from_edge: edge,
+            edge_pos_norm,
+        })
+        .await;
+
+        let mut snap = self.session_snapshot.write().await;
+        snap.controlling_peer = true;
+        self.emit_session(&snap);
+    }
+
+    pub async fn reclaim_local_cursor(&self, warp_to: Option<(f64, f64)>) {
+        self.input_grabbed.store(false, Ordering::SeqCst);
+        set_cursor_visible(true);
+        if let Some((x, y)) = warp_to {
+            let _ = warp_cursor(x, y);
+        }
+        {
+            let mut det = self.edge_detector.lock().await;
+            det.set_cooldown(Duration::from_millis(250));
+        }
+        let mut snap = self.session_snapshot.write().await;
+        snap.controlling_peer = false;
+        self.emit_session(&snap);
+    }
+
+    pub async fn connect_discovered_peer(self: &Arc<Self>, device_id: &str) -> Result<SessionSnapshot> {
+        let peers = self.discovery.get_peers().await;
+        let peer = peers
+            .into_iter()
+            .find(|p| p.device_id == device_id)
+            .context("selected device is no longer online")?;
+
+        let (identity, prefer_wired) = {
+            let cfg = self.config.read().await;
+            (cfg.identity_keypair()?, cfg.prefer_wired)
+        };
+
+        let conn = connect_smart(&peer.endpoints, &identity, prefer_wired).await?;
+        self.attach_connection(conn, true).await?;
+        Ok(self.session_snapshot.read().await.clone())
+    }
+
+    pub async fn connect_manual_ip(self: &Arc<Self>, address: &str) -> Result<SessionSnapshot> {
+        let full_addr = if address.contains(':') {
+            address.trim().to_string()
+        } else {
+            let port = self.config.read().await.control_port;
+            format!("{}:{}", address.trim(), port)
+        };
+
+        let transport = full_addr
+            .split(':')
+            .next()
+            .and_then(|ip| ip.parse::<std::net::Ipv4Addr>().ok())
+            .map(|v4| cross_remote_core::discovery::classify_interface("", v4))
+            .unwrap_or(LinkTransport::Unknown);
+
+        let identity = self.config.read().await.identity_keypair()?;
+        let conn = connect_direct_addr(&full_addr, transport, &identity, Duration::from_secs(5)).await?;
+        self.attach_connection(conn, true).await?;
+        Ok(self.session_snapshot.read().await.clone())
+    }
+
+    pub async fn connect_via_relay_code(
+        self: &Arc<Self>,
+        relay_addr: &str,
+        room_code: &str,
+    ) -> Result<SessionSnapshot> {
+        let identity = self.config.read().await.identity_keypair()?;
+        let conn = connect_via_relay(relay_addr, room_code, false, &identity).await?;
+        self.attach_connection(conn, true).await?;
+        Ok(self.session_snapshot.read().await.clone())
+    }
+
+    pub async fn start_relay_hosting(self: &Arc<Self>) -> Result<()> {
+        self.stop_relay_hosting().await;
+        let (relay_addr, room_code, identity) = {
+            let cfg = self.config.read().await;
+            (
+                cfg.relay_server_addr.clone(),
+                cfg.relay_room_code.clone(),
+                cfg.identity_keypair()?,
+            )
+        };
+
+        let (stop_tx, mut stop_rx) = oneshot::channel::<()>();
+        *self.relay_host_stop.lock().await = Some(stop_tx);
+        {
+            let mut snap = self.session_snapshot.write().await;
+            snap.relay_hosting = true;
+            self.emit_session(&snap);
+        }
+
+        let engine = self.clone();
+        tauri::async_runtime::spawn(async move {
+            tokio::select! {
+                _ = &mut stop_rx => {
+                    info!("Relay host waiting cancelled");
+                }
+                res = connect_via_relay(&relay_addr, &room_code, true, &identity) => {
+                    match res {
+                        Ok(conn) => {
+                            if let Err(err) = engine.attach_connection(conn, false).await {
+                                warn!("Relay hosted session failed: {}", err);
+                            }
+                        }
+                        Err(err) => {
+                            warn!("Relay host error: {}", err);
+                            let _ = engine.app.emit("engine-error", format!("Relay error: {}", err));
+                        }
+                    }
+                }
+            }
+            let mut snap = engine.session_snapshot.write().await;
+            snap.relay_hosting = false;
+            engine.emit_session(&snap);
+        });
+
+        Ok(())
+    }
+
+    pub async fn stop_relay_hosting(&self) {
+        if let Some(tx) = self.relay_host_stop.lock().await.take() {
+            let _ = tx.send(());
+        }
+        let mut snap = self.session_snapshot.write().await;
+        snap.relay_hosting = false;
+        self.emit_session(&snap);
+    }
+
+    pub async fn respond_pairing(&self, request_id: &str, accepted: bool) -> Result<()> {
+        let tx = self.pending_pairings.lock().await.remove(request_id);
+        if let Some(sender) = tx {
+            let _ = sender.send(accepted);
+        }
+        Ok(())
+    }
+
+    async fn attach_connection(
+        self: &Arc<Self>,
+        conn: EstablishedConnection,
+        is_initiator: bool,
+    ) -> Result<()> {
+        self.disconnect().await;
+
+        let EstablishedConnection {
+            stream,
+            cipher,
+            remote_addr,
+            transport,
+        } = conn;
+
+        let (mut enc_tx, mut enc_rx, sas_pin, peer_pub_b64) = cipher.split();
+        let (mut read_half, mut write_half) = stream.into_split();
+
+        let my_profile = {
+            let mut p = self.local_profile.write().await;
+            p.displays = list_displays();
+            p.clone()
+        };
+
+        // Exchange Hello messages over E2EE channel
+        let peer_profile = if is_initiator {
+            enc_tx
+                .send(
+                    &mut write_half,
+                    &Message::Hello {
+                        profile: my_profile.clone(),
+                        trusted_already: false,
+                        link_transport: transport,
+                    },
+                )
+                .await?;
+            match enc_rx.recv(&mut read_half).await? {
+                Message::Hello { profile, .. } => profile,
+                other => bail!("expected Hello from peer, got {:?}", other),
+            }
+        } else {
+            let incoming = match enc_rx.recv(&mut read_half).await? {
+                Message::Hello { profile, .. } => profile,
+                other => bail!("expected Hello from initiator, got {:?}", other),
+            };
+            enc_tx
+                .send(
+                    &mut write_half,
+                    &Message::Hello {
+                        profile: my_profile.clone(),
+                        trusted_already: self
+                            .config
+                            .read()
+                            .await
+                            .is_peer_trusted(&incoming.device_id, &peer_pub_b64),
+                        link_transport: transport,
+                    },
+                )
+                .await?;
+            incoming
+        };
+
+        // Check trust or request 6-digit SAS PIN approval
+        let already_trusted = self
+            .config
+            .read()
+            .await
+            .is_peer_trusted(&peer_profile.device_id, &peer_pub_b64);
+
+        if !already_trusted {
+            if !is_initiator {
+                // Ask local user to verify SAS PIN via UI modal
+                let request_id = Uuid::new_v4().to_string();
+                let (decision_tx, decision_rx) = oneshot::channel::<bool>();
+                self.pending_pairings
+                    .lock()
+                    .await
+                    .insert(request_id.clone(), decision_tx);
+
+                let prompt = PairingPrompt {
+                    request_id: request_id.clone(),
+                    peer_name: peer_profile.name.clone(),
+                    peer_os: peer_profile.os,
+                    peer_device_id: peer_profile.device_id.clone(),
+                    remote_addr: remote_addr.clone(),
+                    transport,
+                    sas_pin: sas_pin.clone(),
+                };
+                let _ = self.app.emit("pairing-request", &prompt);
+
+                let approved = tokio::time::timeout(Duration::from_secs(60), decision_rx)
+                    .await
+                    .ok()
+                    .and_then(|r| r.ok())
+                    .unwrap_or(false);
+
+                enc_tx
+                    .send(
+                        &mut write_half,
+                        &Message::PairDecision {
+                            accepted: approved,
+                            pin_confirmed: sas_pin.clone(),
+                        },
+                    )
+                    .await?;
+
+                if !approved {
+                    bail!("pairing declined by local user");
+                }
+            } else {
+                // Initiator displays PIN and waits for responder approval
+                let _ = self.app.emit(
+                    "pairing-outbound-pin",
+                    serde_json::json!({
+                        "peer_name": peer_profile.name,
+                        "sas_pin": sas_pin,
+                    }),
+                );
+                match tokio::time::timeout(Duration::from_secs(65), enc_rx.recv(&mut read_half)).await
+                {
+                    Ok(Ok(Message::PairDecision { accepted: true, .. })) => {}
+                    Ok(Ok(Message::PairDecision { accepted: false, .. })) => {
+                        bail!("peer declined pairing request");
+                    }
+                    _ => bail!("pairing confirmation timed out"),
+                }
+            }
+
+            // Persist peer as trusted so future connections are Zero-Click!
+            let mut cfg = self.config.write().await;
+            cfg.trust_peer(TrustedPeer {
+                device_id: peer_profile.device_id.clone(),
+                name: peer_profile.name.clone(),
+                os: peer_profile.os,
+                public_key_b64: peer_pub_b64.clone(),
+                added_at_ms: now_ms(),
+                last_known_ips: vec![remote_addr.clone()],
+            });
+            // Ensure a default placement exists for this peer (Right edge by default)
+            if !cfg
+                .placements
+                .iter()
+                .any(|p| p.peer_device_id == peer_profile.device_id)
+            {
+                cfg.placements.push(PeerPlacement {
+                    peer_device_id: peer_profile.device_id.clone(),
+                    edge: EdgeDirection::Right,
+                    offset_ratio: 0.0,
+                });
+            }
+            let placements_clone = cfg.placements.clone();
+            let _ = cfg.save();
+            drop(cfg);
+
+            self.edge_detector
+                .lock()
+                .await
+                .update_placements(placements_clone);
+        } else {
+            // Even if already trusted, ensure placement exists
+            let mut cfg = self.config.write().await;
+            if !cfg
+                .placements
+                .iter()
+                .any(|p| p.peer_device_id == peer_profile.device_id)
+            {
+                cfg.placements.push(PeerPlacement {
+                    peer_device_id: peer_profile.device_id.clone(),
+                    edge: EdgeDirection::Right,
+                    offset_ratio: 0.0,
+                });
+                let placements_clone = cfg.placements.clone();
+                let _ = cfg.save();
+                drop(cfg);
+                self.edge_detector
+                    .lock()
+                    .await
+                    .update_placements(placements_clone);
+            }
+        }
+
+        // Set up full-duplex message channels
+        let (msg_tx, mut msg_rx) = mpsc::channel::<Message>(256);
+        let (shutdown_tx, mut shutdown_rx) = oneshot::channel::<()>();
+
+        *self.active_session.lock().await = Some(ActiveSessionHandle {
+            tx: msg_tx.clone(),
+            shutdown_tx: Some(shutdown_tx),
+        });
+
+        {
+            let mut snap = self.session_snapshot.write().await;
+            snap.connected = true;
+            snap.peer = Some(peer_profile.clone());
+            snap.remote_addr = Some(remote_addr.clone());
+            snap.transport = Some(transport);
+            snap.transport_label = transport.label().to_string();
+            snap.is_wired = transport.is_wired();
+            snap.sas_pin = Some(sas_pin);
+            snap.controlling_peer = false;
+            snap.peer_controlling_us = false;
+            snap.remote_desktop_active = false;
+            self.emit_session(&snap);
+        }
+
+        // Writer task
+        let writer_engine = self.clone();
+        let writer_handle = tauri::async_runtime::spawn(async move {
+            while let Some(msg) = msg_rx.recv().await {
+                if let Err(err) = enc_tx.send(&mut write_half, &msg).await {
+                    debug!("Writer closed: {}", err);
+                    break;
+                }
+            }
+            let _ = writer_engine;
+        });
+
+        // Heartbeat / RTT ping task
+        let ping_tx = msg_tx.clone();
+        let ping_handle = tauri::async_runtime::spawn(async move {
+            let mut seq = 0u64;
+            let mut interval = tokio::time::interval(Duration::from_secs(2));
+            loop {
+                interval.tick().await;
+                seq += 1;
+                if ping_tx
+                    .send(Message::Ping {
+                        seq,
+                        sent_at_ms: now_ms(),
+                    })
+                    .await
+                    .is_err()
+                {
+                    break;
+                }
+            }
+        });
+
+        // Reader task
+        let reader_engine = self.clone();
+        let reader_tx = msg_tx.clone();
+        tauri::async_runtime::spawn(async move {
+            loop {
+                tokio::select! {
+                    _ = &mut shutdown_rx => {
+                        break;
+                    }
+                    res = enc_rx.recv(&mut read_half) => {
+                        match res {
+                            Ok(msg) => {
+                                reader_engine.handle_peer_message(msg, &reader_tx).await;
+                            }
+                            Err(err) => {
+                                info!("Peer stream closed: {}", err);
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+            ping_handle.abort();
+            writer_handle.abort();
+            reader_engine.cleanup_after_disconnect().await;
+        });
+
+        Ok(())
+    }
+
+    async fn handle_peer_message(self: &Arc<Self>, msg: Message, reply_tx: &mpsc::Sender<Message>) {
+        match msg {
+            Message::Ping { seq, sent_at_ms } => {
+                let _ = reply_tx.send(Message::Pong { seq, sent_at_ms }).await;
+            }
+            Message::Pong { sent_at_ms, .. } => {
+                let rtt = now_ms().saturating_sub(sent_at_ms) as u32;
+                let mut snap = self.session_snapshot.write().await;
+                snap.rtt_ms = Some(rtt);
+                self.emit_session(&snap);
+            }
+            Message::EnterScreen {
+                from_edge,
+                edge_pos_norm,
+            } => {
+                let displays = list_displays();
+                let bounds = ScreenBounds::from_displays(&displays);
+                let (x, y) = compute_entry_coordinates(bounds, from_edge, edge_pos_norm);
+                let _ = warp_cursor(x, y);
+                *self.peer_entry_edge.lock().await = Some(from_edge.opposite());
+                let mut snap = self.session_snapshot.write().await;
+                snap.peer_controlling_us = true;
+                self.emit_session(&snap);
+            }
+            Message::LeaveScreen {
+                exit_edge,
+                edge_pos_norm,
+            } => {
+                let displays = list_displays();
+                let bounds = ScreenBounds::from_displays(&displays);
+                let (x, y) = compute_entry_coordinates(bounds, exit_edge, edge_pos_norm);
+                self.reclaim_local_cursor(Some((x, y))).await;
+            }
+            Message::Input(event) => {
+                let displays = self.local_profile.read().await.displays.clone();
+                let _ = inject_input(event, &displays);
+
+                // Seamless return: if peer is controlling us and pushes back across our entry edge,
+                // hand the cursor smoothly back to the peer.
+                if let InputEvent::MouseMoveRel { dx, dy } = event {
+                    let return_edge = *self.peer_entry_edge.lock().await;
+                    if let (Some(edge), Some((cx, cy))) = (return_edge, get_cursor_position()) {
+                        let bounds = ScreenBounds::from_displays(&displays);
+                        let crossed_back = match edge {
+                            EdgeDirection::Left => cx <= bounds.min_x as f64 + 1.0 && dx < -1.0,
+                            EdgeDirection::Right => cx >= bounds.max_x as f64 - 2.0 && dx > 1.0,
+                            EdgeDirection::Top => cy <= bounds.min_y as f64 + 1.0 && dy < -1.0,
+                            EdgeDirection::Bottom => cy >= bounds.max_y as f64 - 2.0 && dy > 1.0,
+                        };
+                        if crossed_back {
+                            let edge_pos_norm = match edge {
+                                EdgeDirection::Left | EdgeDirection::Right => {
+                                    ((cy - bounds.min_y as f64) / bounds.height()).clamp(0.02, 0.98)
+                                }
+                                EdgeDirection::Top | EdgeDirection::Bottom => {
+                                    ((cx - bounds.min_x as f64) / bounds.width()).clamp(0.02, 0.98)
+                                }
+                            };
+                            *self.peer_entry_edge.lock().await = None;
+                            {
+                                let mut snap = self.session_snapshot.write().await;
+                                snap.peer_controlling_us = false;
+                                self.emit_session(&snap);
+                            }
+                            let _ = reply_tx
+                                .send(Message::LeaveScreen {
+                                    exit_edge: edge,
+                                    edge_pos_norm,
+                                })
+                                .await;
+                        }
+                    }
+                }
+            }
+            Message::Clipboard(payload) => {
+                if self.config.read().await.clipboard_sync_enabled {
+                    let (kind, preview) = match &payload {
+                        ClipboardPayload::Text(s) => {
+                            ("text", s.chars().take(120).collect::<String>())
+                        }
+                        ClipboardPayload::ImagePng { width, height, .. } => {
+                            ("image", format!("Image {}×{} px", width, height))
+                        }
+                    };
+                    let mut bridge = self.clipboard_bridge.lock().await;
+                    if let Err(err) = bridge.apply_remote(&payload) {
+                        warn!("Failed to apply remote clipboard: {}", err);
+                    } else {
+                        drop(bridge);
+                        self.push_clipboard_history("received", kind, preview).await;
+                    }
+                }
+            }
+            Message::StartRemoteDesktop(cfg) => {
+                *self.remote_video_cfg.write().await = cfg;
+                self.start_screen_streaming_loop(reply_tx.clone()).await;
+            }
+            Message::UpdateVideoConfig(cfg) => {
+                *self.remote_video_cfg.write().await = cfg;
+            }
+            Message::StopRemoteDesktop => {
+                self.stop_screen_streaming_loop().await;
+            }
+            Message::ScreenFrame(frame) => {
+                let jpeg_b64 = base64::engine::general_purpose::STANDARD.encode(&frame.data);
+                let ev = RemoteFrameEvent {
+                    seq: frame.seq,
+                    display_index: frame.display_index,
+                    width: frame.width,
+                    height: frame.height,
+                    timestamp_ms: frame.timestamp_ms,
+                    jpeg_b64,
+                };
+                let _ = self.app.emit("remote-frame", ev);
+            }
+            Message::FileOffer(offer) => {
+                self.handle_file_offer(offer, reply_tx).await;
+            }
+            Message::FileAccept {
+                transfer_id,
+                accepted,
+            } => {
+                if accepted {
+                    self.spawn_file_upload(transfer_id, reply_tx.clone()).await;
+                } else {
+                    self.update_transfer_status(&transfer_id, "failed", None, Some("Declined by peer".into())).await;
+                }
+            }
+            Message::FileChunk(chunk) => {
+                self.handle_file_chunk(chunk).await;
+            }
+            Message::FileComplete {
+                transfer_id,
+                ok,
+                error,
+            } => {
+                self.handle_file_complete(transfer_id, ok, error).await;
+            }
+            Message::Disconnect { .. } => {
+                self.cleanup_after_disconnect().await;
+            }
+            _ => {}
+        }
+    }
+
+    async fn start_screen_streaming_loop(self: &Arc<Self>, tx: mpsc::Sender<Message>) {
+        self.stop_screen_streaming_loop().await;
+        let (stop_tx, mut stop_rx) = oneshot::channel::<()>();
+        *self.remote_capture_stop.lock().await = Some(stop_tx);
+
+        let cfg_lock = self.remote_video_cfg.clone();
+        tauri::async_runtime::spawn(async move {
+            let mut encoder = AdaptiveFrameEncoder::new();
+            let mut first = true;
+            loop {
+                if stop_rx.try_recv().is_ok() {
+                    break;
+                }
+                let cfg = cfg_lock.read().await.clone();
+                let fps = cfg.target_fps.clamp(5, 60) as u64;
+                let frame_budget = Duration::from_millis(1000 / fps);
+                let started = Instant::now();
+
+                let disp_idx = cfg.display_index;
+                let capture_res = tokio::task::spawn_blocking(move || capture_display(disp_idx)).await;
+
+                if let Ok(Ok(raw)) = capture_res {
+                    match encoder.encode_if_changed(raw, &cfg, first) {
+                        Ok(Some(frame)) => {
+                            first = false;
+                            if tx.send(Message::ScreenFrame(frame)).await.is_err() {
+                                break;
+                            }
+                        }
+                        Ok(None) => {}
+                        Err(err) => {
+                            warn!("Frame encode error: {}", err);
+                        }
+                    }
+                } else {
+                    tokio::time::sleep(Duration::from_millis(250)).await;
+                }
+
+                let elapsed = started.elapsed();
+                if elapsed < frame_budget {
+                    tokio::time::sleep(frame_budget - elapsed).await;
+                }
+            }
+            debug!("Screen capture streaming loop stopped");
+        });
+    }
+
+    async fn stop_screen_streaming_loop(&self) {
+        if let Some(tx) = self.remote_capture_stop.lock().await.take() {
+            let _ = tx.send(());
+        }
+    }
+
+    pub async fn start_remote_desktop(&self, cfg: RemoteVideoConfig) -> Result<()> {
+        {
+            let mut app_cfg = self.config.write().await;
+            app_cfg.remote_video = cfg.clone();
+            let _ = app_cfg.save();
+        }
+        self.send_to_peer(Message::StartRemoteDesktop(cfg)).await;
+        let mut snap = self.session_snapshot.write().await;
+        snap.remote_desktop_active = true;
+        self.emit_session(&snap);
+        Ok(())
+    }
+
+    pub async fn update_remote_video_config(&self, cfg: RemoteVideoConfig) -> Result<()> {
+        {
+            let mut app_cfg = self.config.write().await;
+            app_cfg.remote_video = cfg.clone();
+            let _ = app_cfg.save();
+        }
+        self.send_to_peer(Message::UpdateVideoConfig(cfg)).await;
+        Ok(())
+    }
+
+    pub async fn stop_remote_desktop(&self) -> Result<()> {
+        self.send_to_peer(Message::StopRemoteDesktop).await;
+        let mut snap = self.session_snapshot.write().await;
+        snap.remote_desktop_active = false;
+        self.emit_session(&snap);
+        Ok(())
+    }
+
+    pub async fn send_remote_input(&self, event: InputEvent) -> Result<()> {
+        let ev = match event {
+            InputEvent::Key { key, pressed } => {
+                let mapped = self.map_outgoing_key(key).await;
+                InputEvent::Key {
+                    key: mapped,
+                    pressed,
+                }
+            }
+            other => other,
+        };
+        self.send_to_peer(Message::Input(ev)).await;
+        Ok(())
+    }
+
+    pub async fn send_file(&self, file_path: String) -> Result<TransferItem> {
+        let path = PathBuf::from(&file_path);
+        let meta = fs::metadata(&path).await.context("file not found")?;
+        if !meta.is_file() {
+            bail!("only files can be transferred directly");
+        }
+
+        let file_name = path
+            .file_name()
+            .map(|n| n.to_string_lossy().to_string())
+            .unwrap_or_else(|| "unnamed.bin".into());
+        let total_bytes = meta.len();
+
+        // Compute SHA-256 digest
+        let mut f = File::open(&path).await?;
+        let mut hasher = Sha256::new();
+        let mut buf = vec![0u8; 256 * 1024];
+        loop {
+            let n = f.read(&mut buf).await?;
+            if n == 0 {
+                break;
+            }
+            hasher.update(&buf[..n]);
+        }
+        let sha256_hex = format!("{:x}", hasher.finalize());
+
+        let transfer_id = Uuid::new_v4().to_string();
+        let item = TransferItem {
+            transfer_id: transfer_id.clone(),
+            file_name: file_name.clone(),
+            direction: "upload".into(),
+            total_bytes,
+            transferred_bytes: 0,
+            status: "pending".into(),
+            saved_path: Some(file_path.clone()),
+            error: None,
+        };
+
+        self.outgoing_files.lock().await.insert(
+            transfer_id.clone(),
+            OutgoingFileState { path, total_bytes },
+        );
+        self.upsert_transfer(item.clone()).await;
+
+        self.send_to_peer(Message::FileOffer(FileTransferOffer {
+            transfer_id,
+            file_name,
+            total_bytes,
+            sha256_hex,
+        }))
+        .await;
+
+        Ok(item)
+    }
+
+    async fn handle_file_offer(&self, offer: FileTransferOffer, reply_tx: &mpsc::Sender<Message>) {
+        let download_dir = PathBuf::from(self.config.read().await.download_dir.clone());
+        let _ = fs::create_dir_all(&download_dir).await;
+
+        let safe_name = offer
+            .file_name
+            .replace(['/', '\\'], "_")
+            .trim_start_matches('.')
+            .to_string();
+        let dest = download_dir.join(if safe_name.is_empty() {
+            "received_file.bin".into()
+        } else {
+            safe_name
+        });
+
+        match File::create(&dest).await {
+            Ok(file) => {
+                self.incoming_files.lock().await.insert(
+                    offer.transfer_id.clone(),
+                    IncomingFileState {
+                        file,
+                        path: dest.clone(),
+                        total_bytes: offer.total_bytes,
+                        received_bytes: 0,
+                        expected_sha256: offer.sha256_hex,
+                        hasher: Sha256::new(),
+                    },
+                );
+                self.upsert_transfer(TransferItem {
+                    transfer_id: offer.transfer_id.clone(),
+                    file_name: offer.file_name,
+                    direction: "download".into(),
+                    total_bytes: offer.total_bytes,
+                    transferred_bytes: 0,
+                    status: "transferring".into(),
+                    saved_path: Some(dest.to_string_lossy().to_string()),
+                    error: None,
+                })
+                .await;
+                let _ = reply_tx
+                    .send(Message::FileAccept {
+                        transfer_id: offer.transfer_id,
+                        accepted: true,
+                    })
+                    .await;
+            }
+            Err(err) => {
+                warn!("Cannot create incoming file {:?}: {}", dest, err);
+                let _ = reply_tx
+                    .send(Message::FileAccept {
+                        transfer_id: offer.transfer_id,
+                        accepted: false,
+                    })
+                    .await;
+            }
+        }
+    }
+
+    async fn spawn_file_upload(self: &Arc<Self>, transfer_id: String, tx: mpsc::Sender<Message>) {
+        let Some(state) = self.outgoing_files.lock().await.remove(&transfer_id) else {
+            return;
+        };
+        let engine = self.clone();
+        tauri::async_runtime::spawn(async move {
+            engine
+                .update_transfer_status(&transfer_id, "transferring", Some(0), None)
+                .await;
+
+            let mut file = match File::open(&state.path).await {
+                Ok(f) => f,
+                Err(err) => {
+                    engine
+                        .update_transfer_status(&transfer_id, "failed", None, Some(err.to_string()))
+                        .await;
+                    let _ = tx
+                        .send(Message::FileComplete {
+                            transfer_id,
+                            ok: false,
+                            error: Some(err.to_string()),
+                        })
+                        .await;
+                    return;
+                }
+            };
+
+            let mut offset = 0u64;
+            let mut buf = vec![0u8; 256 * 1024];
+            loop {
+                match file.read(&mut buf).await {
+                    Ok(0) => break,
+                    Ok(n) => {
+                        let chunk = FileChunk {
+                            transfer_id: transfer_id.clone(),
+                            offset,
+                            data: buf[..n].to_vec(),
+                        };
+                        if tx.send(Message::FileChunk(chunk)).await.is_err() {
+                            engine
+                                .update_transfer_status(
+                                    &transfer_id,
+                                    "failed",
+                                    Some(offset),
+                                    Some("Connection lost".into()),
+                                )
+                                .await;
+                            return;
+                        }
+                        offset += n as u64;
+                        engine
+                            .update_transfer_status(&transfer_id, "transferring", Some(offset), None)
+                            .await;
+                    }
+                    Err(err) => {
+                        engine
+                            .update_transfer_status(
+                                &transfer_id,
+                                "failed",
+                                Some(offset),
+                                Some(err.to_string()),
+                            )
+                            .await;
+                        return;
+                    }
+                }
+            }
+
+            let _ = tx
+                .send(Message::FileComplete {
+                    transfer_id: transfer_id.clone(),
+                    ok: true,
+                    error: None,
+                })
+                .await;
+            engine
+                .update_transfer_status(&transfer_id, "completed", Some(state.total_bytes), None)
+                .await;
+        });
+    }
+
+    async fn handle_file_chunk(&self, chunk: FileChunk) {
+        let mut guard = self.incoming_files.lock().await;
+        if let Some(st) = guard.get_mut(&chunk.transfer_id) {
+            if st.file.write_all(&chunk.data).await.is_ok() {
+                st.hasher.update(&chunk.data);
+                st.received_bytes += chunk.data.len() as u64;
+                let recvd = st.received_bytes;
+                drop(guard);
+                self.update_transfer_status(&chunk.transfer_id, "transferring", Some(recvd), None)
+                    .await;
+            }
+        }
+    }
+
+    async fn handle_file_complete(&self, transfer_id: String, ok: bool, error: Option<String>) {
+        if let Some(mut st) = self.incoming_files.lock().await.remove(&transfer_id) {
+            let _ = st.file.flush().await;
+            if !ok {
+                self.update_transfer_status(&transfer_id, "failed", Some(st.received_bytes), error)
+                    .await;
+                return;
+            }
+            let actual_sha = format!("{:x}", st.hasher.finalize());
+            if actual_sha == st.expected_sha256 {
+                self.update_transfer_status(&transfer_id, "completed", Some(st.total_bytes), None)
+                    .await;
+            } else {
+                self.update_transfer_status(
+                    &transfer_id,
+                    "failed",
+                    Some(st.received_bytes),
+                    Some("SHA-256 integrity mismatch".into()),
+                )
+                .await;
+                let _ = fs::remove_file(&st.path).await;
+            }
+        }
+    }
+
+    async fn upsert_transfer(&self, item: TransferItem) {
+        let list = {
+            let mut map = self.transfers.write().await;
+            map.insert(item.transfer_id.clone(), item);
+            map.values().cloned().collect::<Vec<_>>()
+        };
+        self.emit_transfers(list);
+    }
+
+    async fn update_transfer_status(
+        &self,
+        transfer_id: &str,
+        status: &str,
+        transferred: Option<u64>,
+        error: Option<String>,
+    ) {
+        let list = {
+            let mut map = self.transfers.write().await;
+            if let Some(it) = map.get_mut(transfer_id) {
+                it.status = status.into();
+                if let Some(b) = transferred {
+                    it.transferred_bytes = b;
+                }
+                if error.is_some() {
+                    it.error = error;
+                }
+            }
+            map.values().cloned().collect::<Vec<_>>()
+        };
+        self.emit_transfers(list);
+    }
+
+    pub async fn send_to_peer(&self, msg: Message) {
+        let tx = {
+            self.active_session
+                .lock()
+                .await
+                .as_ref()
+                .map(|s| s.tx.clone())
+        };
+        if let Some(sender) = tx {
+            let _ = sender.send(msg).await;
+        }
+    }
+
+    pub async fn disconnect(&self) {
+        self.send_to_peer(Message::Disconnect {
+            reason: "User disconnected".into(),
+        })
+        .await;
+        if let Some(mut handle) = self.active_session.lock().await.take() {
+            if let Some(stop) = handle.shutdown_tx.take() {
+                let _ = stop.send(());
+            }
+        }
+        self.cleanup_after_disconnect().await;
+    }
+
+    async fn cleanup_after_disconnect(&self) {
+        self.stop_screen_streaming_loop().await;
+        self.reclaim_local_cursor(None).await;
+        *self.active_session.lock().await = None;
+        let relay_hosting = self.session_snapshot.read().await.relay_hosting;
+        let mut snap = SessionSnapshot::default();
+        snap.relay_hosting = relay_hosting;
+        *self.session_snapshot.write().await = snap.clone();
+        self.emit_session(&snap);
+    }
+
+    pub async fn update_config(&self, new_cfg: AppConfig) -> Result<AppConfig> {
+        new_cfg.save()?;
+        {
+            let mut det = self.edge_detector.lock().await;
+            det.update_placements(new_cfg.placements.clone());
+            det.update_config(new_cfg.edge_switch.clone());
+        }
+        {
+            let mut prof = self.local_profile.write().await;
+            prof.name = new_cfg.device_name.clone();
+            prof.control_port = new_cfg.control_port;
+        }
+        *self.config.write().await = new_cfg.clone();
+        Ok(new_cfg)
+    }
+
+    pub async fn toggle_screen_lock(&self) -> Result<bool> {
+        let mut cfg = self.config.read().await.clone();
+        cfg.edge_switch.locked = !cfg.edge_switch.locked;
+        let locked = cfg.edge_switch.locked;
+        self.update_config(cfg).await?;
+        Ok(locked)
+    }
+
+    pub async fn get_status(&self) -> LocalStatus {
+        let mut profile = self.local_profile.read().await.clone();
+        profile.displays = list_displays();
+        LocalStatus {
+            profile,
+            interfaces: list_local_interfaces(),
+            permissions: check_permissions(),
+            config: self.config.read().await.clone(),
+            session: self.session_snapshot.read().await.clone(),
+            discovered_peers: self.discovery.get_peers().await,
+            clipboard_history: self.clipboard_history.read().await.iter().cloned().collect(),
+            transfers: self.transfers.read().await.values().cloned().collect(),
+        }
+    }
+}

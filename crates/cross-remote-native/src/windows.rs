@@ -1,0 +1,561 @@
+use anyhow::{bail, Context, Result};
+use cross_remote_core::keymap::{logical_to_windows_vk, windows_vk_to_logical};
+use cross_remote_core::protocol::{DisplayInfo, InputEvent, LogicalKey, MouseButton, OsType};
+use std::mem::size_of;
+use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
+use std::sync::mpsc::SyncSender;
+use std::sync::{Arc, OnceLock};
+use tracing::{debug, warn};
+use windows::Win32::Foundation::{BOOL, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
+use windows::Win32::Graphics::Gdi::{
+    BitBlt, CreateCompatibleBitmap, CreateCompatibleDC, DeleteDC, DeleteObject,
+    EnumDisplayMonitors, GetDC, GetDIBits, GetMonitorInfoW, ReleaseDC, SelectObject, BITMAPINFO,
+    BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS, HDC, HMONITOR, MONITORINFOEXW, SRCCOPY,
+};
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+    GetAsyncKeyState, SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE, KEYBDINPUT,
+    KEYEVENTF_EXTENDEDKEY, KEYEVENTF_KEYUP, MOUSEEVENTF_ABSOLUTE, MOUSEEVENTF_HWHEEL,
+    MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP, MOUSEEVENTF_MIDDLEDOWN, MOUSEEVENTF_MIDDLEUP,
+    MOUSEEVENTF_MOVE, MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP, MOUSEEVENTF_VIRTUALDESK,
+    MOUSEEVENTF_WHEEL, MOUSEEVENTF_XDOWN, MOUSEEVENTF_XUP, MOUSEINPUT, VIRTUAL_KEY,
+};
+use windows::Win32::UI::WindowsAndMessaging::{
+    CallNextHookEx, DispatchMessageW, GetCursorPos, GetMessageW, GetSystemMetrics, SetCursorPos,
+    SetWindowsHookExW, ShowCursor, TranslateMessage, HHOOK, KBDLLHOOKSTRUCT, LLKHF_INJECTED,
+    LLMHF_INJECTED, MONITORINFOF_PRIMARY, MSG, MSLLHOOKSTRUCT, SM_CXVIRTUALSCREEN,
+    SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, WH_KEYBOARD_LL, WH_MOUSE_LL,
+    WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MBUTTONUP,
+    WM_MOUSEHWHEEL, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SYSKEYDOWN,
+    WM_SYSKEYUP, WM_XBUTTONDOWN, WM_XBUTTONUP,
+};
+
+use crate::{CapturedLocalInput, PermissionStatus, RawCaptureFrame};
+
+struct HookGlobals {
+    grabbed: Arc<AtomicBool>,
+    tx: SyncSender<CapturedLocalInput>,
+    anchor_x: AtomicI32,
+    anchor_y: AtomicI32,
+}
+
+static HOOK_GLOBALS: OnceLock<HookGlobals> = OnceLock::new();
+
+unsafe extern "system" fn enum_monitor_proc(
+    hmonitor: HMONITOR,
+    _hdc: HDC,
+    _rect: *mut RECT,
+    lparam: LPARAM,
+) -> BOOL {
+    let list = &mut *(lparam.0 as *mut Vec<DisplayInfo>);
+    let mut info = MONITORINFOEXW::default();
+    info.monitorInfo.cbSize = size_of::<MONITORINFOEXW>() as u32;
+    if GetMonitorInfoW(hmonitor, &mut info.monitorInfo as *mut _ as *mut _).as_bool() {
+        let rc = info.monitorInfo.rcMonitor;
+        let is_primary = (info.monitorInfo.dwFlags & MONITORINFOF_PRIMARY) != 0;
+        let idx = list.len() as u32;
+        list.push(DisplayInfo {
+            id: idx,
+            name: if is_primary {
+                "Primary Monitor".into()
+            } else {
+                format!("Monitor {}", idx + 1)
+            },
+            x: rc.left,
+            y: rc.top,
+            width: (rc.right - rc.left).max(1) as u32,
+            height: (rc.bottom - rc.top).max(1) as u32,
+            scale_factor: 1.0,
+            is_primary,
+        });
+    }
+    BOOL(1)
+}
+
+pub fn list_displays() -> Vec<DisplayInfo> {
+    let mut list: Vec<DisplayInfo> = Vec::new();
+    unsafe {
+        let _ = EnumDisplayMonitors(
+            HDC::default(),
+            None,
+            Some(enum_monitor_proc),
+            LPARAM(&mut list as *mut Vec<DisplayInfo> as isize),
+        );
+    }
+    if list.is_empty() {
+        list.push(DisplayInfo {
+            id: 0,
+            name: "Primary Monitor".into(),
+            x: 0,
+            y: 0,
+            width: 1920,
+            height: 1080,
+            scale_factor: 1.0,
+            is_primary: true,
+        });
+    }
+    list
+}
+
+pub fn check_permissions() -> PermissionStatus {
+    PermissionStatus {
+        platform: OsType::Windows,
+        accessibility_granted: true,
+        screen_recording_granted: true,
+        notes: "Windows native Win32 hooks and GDI capture are ready (no special permissions needed).".into(),
+    }
+}
+
+pub fn get_cursor_position() -> Option<(f64, f64)> {
+    let mut pt = POINT::default();
+    unsafe {
+        if GetCursorPos(&mut pt).is_ok() {
+            return Some((pt.x as f64, pt.y as f64));
+        }
+    }
+    None
+}
+
+pub fn warp_cursor(x: f64, y: f64) -> Result<()> {
+    unsafe {
+        let _ = SetCursorPos(x.round() as i32, y.round() as i32);
+    }
+    Ok(())
+}
+
+pub fn set_cursor_visible(visible: bool) {
+    unsafe {
+        ShowCursor(visible);
+    }
+}
+
+pub fn capture_display(display_index: u32) -> Result<RawCaptureFrame> {
+    let displays = list_displays();
+    let target = displays
+        .get(display_index as usize)
+        .or_else(|| displays.first())
+        .context("no displays available")?;
+
+    let w = target.width as i32;
+    let h = target.height as i32;
+
+    unsafe {
+        let screen_dc = GetDC(HWND::default());
+        if screen_dc.is_invalid() {
+            bail!("GetDC failed");
+        }
+        let mem_dc = CreateCompatibleDC(screen_dc);
+        if mem_dc.is_invalid() {
+            ReleaseDC(HWND::default(), screen_dc);
+            bail!("CreateCompatibleDC failed");
+        }
+        let bmp = CreateCompatibleBitmap(screen_dc, w, h);
+        if bmp.is_invalid() {
+            let _ = DeleteDC(mem_dc);
+            ReleaseDC(HWND::default(), screen_dc);
+            bail!("CreateCompatibleBitmap failed");
+        }
+
+        let old_obj = SelectObject(mem_dc, bmp);
+        let blt_ok = BitBlt(mem_dc, 0, 0, w, h, screen_dc, target.x, target.y, SRCCOPY).is_ok();
+
+        let mut bmi = BITMAPINFO {
+            bmiHeader: BITMAPINFOHEADER {
+                biSize: size_of::<BITMAPINFOHEADER>() as u32,
+                biWidth: w,
+                biHeight: -h, // top-down DIB
+                biPlanes: 1,
+                biBitCount: 32,
+                biCompression: BI_RGB.0,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+
+        let mut buf = vec![0u8; (w * h * 4) as usize];
+        let lines = if blt_ok {
+            GetDIBits(
+                mem_dc,
+                bmp,
+                0,
+                h as u32,
+                Some(buf.as_mut_ptr() as *mut _),
+                &mut bmi,
+                DIB_RGB_COLORS,
+            )
+        } else {
+            0
+        };
+
+        SelectObject(mem_dc, old_obj);
+        let _ = DeleteObject(bmp);
+        let _ = DeleteDC(mem_dc);
+        ReleaseDC(HWND::default(), screen_dc);
+
+        if lines == 0 {
+            bail!("GDI BitBlt/GetDIBits capture failed");
+        }
+
+        // Convert BGRA -> RGBA in place
+        for px in buf.chunks_exact_mut(4) {
+            px.swap(0, 2);
+            px[3] = 255;
+        }
+
+        Ok(RawCaptureFrame {
+            width: target.width,
+            height: target.height,
+            rgba: buf,
+        })
+    }
+}
+
+fn is_extended_key(key: LogicalKey) -> bool {
+    matches!(
+        key,
+        LogicalKey::ArrowUp
+            | LogicalKey::ArrowDown
+            | LogicalKey::ArrowLeft
+            | LogicalKey::ArrowRight
+            | LogicalKey::Insert
+            | LogicalKey::Delete
+            | LogicalKey::Home
+            | LogicalKey::End
+            | LogicalKey::PageUp
+            | LogicalKey::PageDown
+            | LogicalKey::ControlRight
+            | LogicalKey::AltRight
+            | LogicalKey::MetaLeft
+            | LogicalKey::MetaRight
+    )
+}
+
+pub fn inject_input(event: InputEvent, displays: &[DisplayInfo]) -> Result<()> {
+    match event {
+        InputEvent::MouseMoveRel { dx, dy } => {
+            let input = INPUT {
+                r#type: INPUT_MOUSE,
+                Anonymous: INPUT_0 {
+                    mi: MOUSEINPUT {
+                        dx: dx.round() as i32,
+                        dy: dy.round() as i32,
+                        mouseData: 0,
+                        dwFlags: MOUSEEVENTF_MOVE,
+                        time: 0,
+                        dwExtraInfo: 0,
+                    },
+                },
+            };
+            unsafe {
+                SendInput(&[input], size_of::<INPUT>() as i32);
+            }
+        }
+        InputEvent::MouseMoveAbs {
+            x_norm,
+            y_norm,
+            display_index,
+        } => {
+            let target = displays
+                .get(display_index as usize)
+                .or_else(|| displays.first());
+            let (px, py) = match target {
+                Some(d) => (
+                    d.x as f64 + x_norm.clamp(0.0, 1.0) * d.width as f64,
+                    d.y as f64 + y_norm.clamp(0.0, 1.0) * d.height as f64,
+                ),
+                None => (x_norm * 1920.0, y_norm * 1080.0),
+            };
+
+            unsafe {
+                let vx = GetSystemMetrics(SM_XVIRTUALSCREEN) as f64;
+                let vy = GetSystemMetrics(SM_YVIRTUALSCREEN) as f64;
+                let vw = GetSystemMetrics(SM_CXVIRTUALSCREEN).max(1) as f64;
+                let vh = GetSystemMetrics(SM_CYVIRTUALSCREEN).max(1) as f64;
+
+                let abs_x = (((px - vx) * 65535.0) / vw).round() as i32;
+                let abs_y = (((py - vy) * 65535.0) / vh).round() as i32;
+
+                let input = INPUT {
+                    r#type: INPUT_MOUSE,
+                    Anonymous: INPUT_0 {
+                        mi: MOUSEINPUT {
+                            dx: abs_x,
+                            dy: abs_y,
+                            mouseData: 0,
+                            dwFlags: MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK,
+                            time: 0,
+                            dwExtraInfo: 0,
+                        },
+                    },
+                };
+                SendInput(&[input], size_of::<INPUT>() as i32);
+            }
+        }
+        InputEvent::MouseButton { button, pressed } => {
+            let (flags, data) = match (button, pressed) {
+                (MouseButton::Left, true) => (MOUSEEVENTF_LEFTDOWN, 0u32),
+                (MouseButton::Left, false) => (MOUSEEVENTF_LEFTUP, 0),
+                (MouseButton::Right, true) => (MOUSEEVENTF_RIGHTDOWN, 0),
+                (MouseButton::Right, false) => (MOUSEEVENTF_RIGHTUP, 0),
+                (MouseButton::Middle, true) => (MOUSEEVENTF_MIDDLEDOWN, 0),
+                (MouseButton::Middle, false) => (MOUSEEVENTF_MIDDLEUP, 0),
+                (MouseButton::Back, true) => (MOUSEEVENTF_XDOWN, 1),
+                (MouseButton::Back, false) => (MOUSEEVENTF_XUP, 1),
+                (MouseButton::Forward, true) => (MOUSEEVENTF_XDOWN, 2),
+                (MouseButton::Forward, false) => (MOUSEEVENTF_XUP, 2),
+            };
+            let input = INPUT {
+                r#type: INPUT_MOUSE,
+                Anonymous: INPUT_0 {
+                    mi: MOUSEINPUT {
+                        dx: 0,
+                        dy: 0,
+                        mouseData: data,
+                        dwFlags: flags,
+                        time: 0,
+                        dwExtraInfo: 0,
+                    },
+                },
+            };
+            unsafe {
+                SendInput(&[input], size_of::<INPUT>() as i32);
+            }
+        }
+        InputEvent::MouseScroll { dx, dy, smooth } => {
+            let scale = if smooth { 15.0 } else { 120.0 };
+            if dy.abs() > 0.01 {
+                let input = INPUT {
+                    r#type: INPUT_MOUSE,
+                    Anonymous: INPUT_0 {
+                        mi: MOUSEINPUT {
+                            dx: 0,
+                            dy: 0,
+                            mouseData: (dy * scale).round() as i32 as u32,
+                            dwFlags: MOUSEEVENTF_WHEEL,
+                            time: 0,
+                            dwExtraInfo: 0,
+                        },
+                    },
+                };
+                unsafe { SendInput(&[input], size_of::<INPUT>() as i32) };
+            }
+            if dx.abs() > 0.01 {
+                let input = INPUT {
+                    r#type: INPUT_MOUSE,
+                    Anonymous: INPUT_0 {
+                        mi: MOUSEINPUT {
+                            dx: 0,
+                            dy: 0,
+                            mouseData: (dx * scale).round() as i32 as u32,
+                            dwFlags: MOUSEEVENTF_HWHEEL,
+                            time: 0,
+                            dwExtraInfo: 0,
+                        },
+                    },
+                };
+                unsafe { SendInput(&[input], size_of::<INPUT>() as i32) };
+            }
+        }
+        InputEvent::Key { key, pressed } => {
+            if let Some(vk) = logical_to_windows_vk(key) {
+                let mut flags = if is_extended_key(key) {
+                    KEYEVENTF_EXTENDEDKEY
+                } else {
+                    Default::default()
+                };
+                if !pressed {
+                    flags |= KEYEVENTF_KEYUP;
+                }
+                let input = INPUT {
+                    r#type: INPUT_KEYBOARD,
+                    Anonymous: INPUT_0 {
+                        ki: KEYBDINPUT {
+                            wVk: VIRTUAL_KEY(vk),
+                            wScan: 0,
+                            dwFlags: flags,
+                            time: 0,
+                            dwExtraInfo: 0,
+                        },
+                    },
+                };
+                unsafe {
+                    SendInput(&[input], size_of::<INPUT>() as i32);
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+unsafe extern "system" fn mouse_hook_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    if code >= 0 {
+        if let Some(g) = HOOK_GLOBALS.get() {
+            let info = &*(lparam.0 as *const MSLLHOOKSTRUCT);
+            // Pass through our own SendInput events
+            if (info.flags & LLMHF_INJECTED) != 0 {
+                return CallNextHookEx(HHOOK::default(), code, wparam, lparam);
+            }
+
+            let is_grabbed = g.grabbed.load(Ordering::Relaxed);
+            let msg = wparam.0 as u32;
+
+            if !is_grabbed {
+                if msg == WM_MOUSEMOVE {
+                    g.anchor_x.store(info.pt.x, Ordering::Relaxed);
+                    g.anchor_y.store(info.pt.y, Ordering::Relaxed);
+                    let _ = g.tx.try_send(CapturedLocalInput::LocalCursorPos {
+                        x: info.pt.x as f64,
+                        y: info.pt.y as f64,
+                    });
+                }
+                return CallNextHookEx(HHOOK::default(), code, wparam, lparam);
+            }
+
+            // Grabbed: compute delta relative to anchor and suppress locally
+            match msg {
+                WM_MOUSEMOVE => {
+                    let ax = g.anchor_x.load(Ordering::Relaxed);
+                    let ay = g.anchor_y.load(Ordering::Relaxed);
+                    let dx = (info.pt.x - ax) as f64;
+                    let dy = (info.pt.y - ay) as f64;
+                    if dx != 0.0 || dy != 0.0 {
+                        let _ = g.tx.try_send(CapturedLocalInput::MouseMoveRel { dx, dy });
+                        let _ = SetCursorPos(ax, ay);
+                    }
+                }
+                WM_LBUTTONDOWN => {
+                    let _ = g.tx.try_send(CapturedLocalInput::MouseButton {
+                        button: MouseButton::Left,
+                        pressed: true,
+                    });
+                }
+                WM_LBUTTONUP => {
+                    let _ = g.tx.try_send(CapturedLocalInput::MouseButton {
+                        button: MouseButton::Left,
+                        pressed: false,
+                    });
+                }
+                WM_RBUTTONDOWN => {
+                    let _ = g.tx.try_send(CapturedLocalInput::MouseButton {
+                        button: MouseButton::Right,
+                        pressed: true,
+                    });
+                }
+                WM_RBUTTONUP => {
+                    let _ = g.tx.try_send(CapturedLocalInput::MouseButton {
+                        button: MouseButton::Right,
+                        pressed: false,
+                    });
+                }
+                WM_MBUTTONDOWN => {
+                    let _ = g.tx.try_send(CapturedLocalInput::MouseButton {
+                        button: MouseButton::Middle,
+                        pressed: true,
+                    });
+                }
+                WM_MBUTTONUP => {
+                    let _ = g.tx.try_send(CapturedLocalInput::MouseButton {
+                        button: MouseButton::Middle,
+                        pressed: false,
+                    });
+                }
+                WM_XBUTTONDOWN | WM_XBUTTONUP => {
+                    let pressed = msg == WM_XBUTTONDOWN;
+                    let xbtn = ((info.mouseData >> 16) & 0xFFFF) as u16;
+                    let button = if xbtn == 1 {
+                        MouseButton::Back
+                    } else {
+                        MouseButton::Forward
+                    };
+                    let _ = g
+                        .tx
+                        .try_send(CapturedLocalInput::MouseButton { button, pressed });
+                }
+                WM_MOUSEWHEEL => {
+                    let delta = ((info.mouseData >> 16) & 0xFFFF) as i16 as f64 / 120.0;
+                    let _ = g.tx.try_send(CapturedLocalInput::MouseScroll {
+                        dx: 0.0,
+                        dy: delta,
+                        smooth: false,
+                    });
+                }
+                WM_MOUSEHWHEEL => {
+                    let delta = ((info.mouseData >> 16) & 0xFFFF) as i16 as f64 / 120.0;
+                    let _ = g.tx.try_send(CapturedLocalInput::MouseScroll {
+                        dx: delta,
+                        dy: 0.0,
+                        smooth: false,
+                    });
+                }
+                _ => {}
+            }
+            return LRESULT(1);
+        }
+    }
+    CallNextHookEx(HHOOK::default(), code, wparam, lparam)
+}
+
+unsafe extern "system" fn keyboard_hook_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    if code >= 0 {
+        if let Some(g) = HOOK_GLOBALS.get() {
+            let info = &*(lparam.0 as *const KBDLLHOOKSTRUCT);
+            if (info.flags.0 & LLKHF_INJECTED.0) != 0 {
+                return CallNextHookEx(HHOOK::default(), code, wparam, lparam);
+            }
+            if !g.grabbed.load(Ordering::Relaxed) {
+                return CallNextHookEx(HHOOK::default(), code, wparam, lparam);
+            }
+
+            let msg = wparam.0 as u32;
+            let pressed = msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN;
+            let released = msg == WM_KEYUP || msg == WM_SYSKEYUP;
+            if pressed || released {
+                let key = windows_vk_to_logical(info.vkCode as u16);
+
+                // Emergency release: Ctrl+Alt+Esc
+                if pressed && key == LogicalKey::Escape {
+                    let ctrl = (GetAsyncKeyState(0x11) as u16 & 0x8000) != 0;
+                    let alt = (GetAsyncKeyState(0x12) as u16 & 0x8000) != 0;
+                    if ctrl && alt {
+                        g.grabbed.store(false, Ordering::SeqCst);
+                        let _ = g.tx.try_send(CapturedLocalInput::EmergencyRelease);
+                        return LRESULT(1);
+                    }
+                }
+
+                let _ = g.tx.try_send(CapturedLocalInput::Key { key, pressed });
+                return LRESULT(1);
+            }
+        }
+    }
+    CallNextHookEx(HHOOK::default(), code, wparam, lparam)
+}
+
+pub fn start_input_hook(
+    grabbed: Arc<AtomicBool>,
+    tx: SyncSender<CapturedLocalInput>,
+) -> Result<()> {
+    let _ = HOOK_GLOBALS.set(HookGlobals {
+        grabbed,
+        tx,
+        anchor_x: AtomicI32::new(640),
+        anchor_y: AtomicI32::new(360),
+    });
+
+    std::thread::Builder::new()
+        .name("cross-remote-win32-hooks".into())
+        .spawn(|| unsafe {
+            let mh = SetWindowsHookExW(WH_MOUSE_LL, Some(mouse_hook_proc), None, 0);
+            let kh = SetWindowsHookExW(WH_KEYBOARD_LL, Some(keyboard_hook_proc), None, 0);
+            if mh.is_err() || kh.is_err() {
+                warn!("Failed to install Win32 low-level hooks");
+                return;
+            }
+            debug!("Windows WH_MOUSE_LL + WH_KEYBOARD_LL hooks active");
+            let mut msg = MSG::default();
+            while GetMessageW(&mut msg, HWND::default(), 0, 0).as_bool() {
+                let _ = TranslateMessage(&msg);
+                DispatchMessageW(&msg);
+            }
+        })?;
+    Ok(())
+}

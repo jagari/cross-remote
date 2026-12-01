@@ -1,0 +1,190 @@
+export type OsType = "macos" | "windows" | "linux";
+
+export type LinkTransport =
+  | "usb_direct"
+  | "ethernet"
+  | "wifi"
+  | "vpn"
+  | "relay"
+  | "unknown";
+
+export type EdgeDirection = "left" | "right" | "top" | "bottom";
+
+export type MouseButton = "left" | "right" | "middle" | "back" | "forward";
+
+export interface DisplayInfo {
+  id: number;
+  name: string;
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+  scale_factor: number;
+  is_primary: boolean;
+}
+
+export interface DeviceProfile {
+  device_id: string;
+  name: string;
+  os: OsType;
+  protocol_version: number;
+  displays: DisplayInfo[];
+  control_port: number;
+  public_key_b64: string;
+}
+
+export interface LocalInterfaceInfo {
+  name: string;
+  ip: string;
+  broadcast: string;
+  transport: LinkTransport;
+}
+
+export interface DiscoveredEndpoint {
+  ip: string;
+  port: number;
+  transport: LinkTransport;
+  last_seen_ms: number;
+}
+
+export interface DiscoveredPeer {
+  device_id: string;
+  name: string;
+  os: OsType;
+  public_key_b64: string;
+  control_port: number;
+  endpoints: DiscoveredEndpoint[];
+  best_transport: LinkTransport;
+  last_seen_ms: number;
+}
+
+export interface PermissionStatus {
+  platform: OsType;
+  accessibility_granted: boolean;
+  screen_recording_granted: boolean;
+  notes: string;
+}
+
+export interface SmartKeyMapConfig {
+  swap_cmd_ctrl_across_os: boolean;
+}
+
+export interface EdgeSwitchConfig {
+  enabled: boolean;
+  edge_delay_ms: number;
+  corner_guard_px: number;
+  locked: boolean;
+}
+
+export interface PeerPlacement {
+  peer_device_id: string;
+  edge: EdgeDirection;
+  offset_ratio: number;
+}
+
+export interface TrustedPeer {
+  device_id: string;
+  name: string;
+  os: OsType;
+  public_key_b64: string;
+  added_at_ms: number;
+  last_known_ips: string[];
+}
+
+export interface RemoteVideoConfig {
+  display_index: number;
+  target_fps: number;
+  quality: number;
+  max_width: number;
+  adaptive: boolean;
+}
+
+export interface AppConfig {
+  device_id: string;
+  device_name: string;
+  secret_key_b64: string;
+  control_port: number;
+  discovery_port: number;
+  relay_server_addr: string;
+  relay_room_code: string;
+  prefer_wired: boolean;
+  auto_reconnect: boolean;
+  clipboard_sync_enabled: boolean;
+  download_dir: string;
+  smart_keymap: SmartKeyMapConfig;
+  edge_switch: EdgeSwitchConfig;
+  placements: PeerPlacement[];
+  trusted_peers: TrustedPeer[];
+  remote_video: RemoteVideoConfig;
+}
+
+export interface SessionSnapshot {
+  connected: boolean;
+  peer: DeviceProfile | null;
+  remote_addr: string | null;
+  transport: LinkTransport | null;
+  transport_label: string;
+  is_wired: boolean;
+  rtt_ms: number | null;
+  sas_pin: string | null;
+  controlling_peer: boolean;
+  peer_controlling_us: boolean;
+  remote_desktop_active: boolean;
+  relay_hosting: boolean;
+}
+
+export interface PairingPrompt {
+  request_id: string;
+  peer_name: string;
+  peer_os: OsType;
+  peer_device_id: string;
+  remote_addr: string;
+  transport: LinkTransport;
+  sas_pin: string;
+}
+
+export interface OutboundPinEvent {
+  peer_name: string;
+  sas_pin: string;
+}
+
+export interface RemoteFrameEvent {
+  seq: number;
+  display_index: number;
+  width: number;
+  height: number;
+  timestamp_ms: number;
+  jpeg_b64: string;
+}
+
+export interface ClipboardHistoryItem {
+  id: string;
+  direction: "sent" | "received";
+  kind: "text" | "image";
+  preview: string;
+  timestamp_ms: number;
+}
+
+export interface TransferItem {
+  transfer_id: string;
+  file_name: string;
+  direction: "upload" | "download";
+  total_bytes: number;
+  transferred_bytes: number;
+  status: "pending" | "transferring" | "completed" | "failed";
+  saved_path: string | null;
+  error: string | null;
+}
+
+export interface LocalStatus {
+  profile: DeviceProfile;
+  interfaces: LocalInterfaceInfo[];
+  permissions: PermissionStatus;
+  config: AppConfig;
+  session: SessionSnapshot;
+  discovered_peers: DiscoveredPeer[];
+  clipboard_history: ClipboardHistoryItem[];
+  transfers: TransferItem[];
+}
+
+export type NavTab = "devices" | "layout" | "remote" | "transfers" | "settings";
