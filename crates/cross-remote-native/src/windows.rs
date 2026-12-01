@@ -2,7 +2,7 @@ use anyhow::{bail, Context, Result};
 use cross_remote_core::keymap::{logical_to_windows_vk, windows_vk_to_logical};
 use cross_remote_core::protocol::{DisplayInfo, InputEvent, LogicalKey, MouseButton, OsType};
 use std::mem::size_of;
-use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, Ordering};
 use std::sync::mpsc::SyncSender;
 use std::sync::{Arc, OnceLock};
 use tracing::{debug, warn};
@@ -21,7 +21,7 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CallNextHookEx, DispatchMessageW, GetCursorPos, GetMessageW, GetSystemMetrics, SetCursorPos,
-    SetWindowsHookExW, ShowCursor, TranslateMessage, HHOOK, KBDLLHOOKSTRUCT, LLKHF_INJECTED,
+    SetWindowsHookExW, TranslateMessage, HHOOK, KBDLLHOOKSTRUCT, LLKHF_INJECTED,
     LLMHF_INJECTED, MONITORINFOF_PRIMARY, MSG, MSLLHOOKSTRUCT, SM_CXVIRTUALSCREEN,
     SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, WH_KEYBOARD_LL, WH_MOUSE_LL,
     WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MBUTTONUP,
@@ -40,6 +40,8 @@ struct HookGlobals {
 }
 
 static HOOK_GLOBALS: OnceLock<HookGlobals> = OnceLock::new();
+static ESC_TAP_COUNT: AtomicU32 = AtomicU32::new(0);
+static ESC_LAST_MS: AtomicU64 = AtomicU64::new(0);
 
 unsafe extern "system" fn enum_monitor_proc(
     hmonitor: HMONITOR,
@@ -123,10 +125,27 @@ pub fn warp_cursor(x: f64, y: f64) -> Result<()> {
     Ok(())
 }
 
-pub fn set_cursor_visible(visible: bool) {
-    unsafe {
-        ShowCursor(visible);
+pub fn enter_cursor_grab() {
+    let displays = list_displays();
+    let primary = displays
+        .iter()
+        .find(|d| d.is_primary)
+        .or_else(|| displays.first());
+    let (cx, cy) = match primary {
+        Some(d) => (d.x + (d.width as i32) / 2, d.y + (d.height as i32) / 2),
+        None => (640, 360),
+    };
+    if let Some(g) = HOOK_GLOBALS.get() {
+        g.anchor_x.store(cx, Ordering::SeqCst);
+        g.anchor_y.store(cy, Ordering::SeqCst);
     }
+    unsafe {
+        let _ = SetCursorPos(cx, cy);
+    }
+}
+
+pub fn exit_cursor_grab() {
+    // Cursor remains safely associated via LRESULT(1) suppression; nothing to unhide.
 }
 
 pub fn capture_display(display_index: u32) -> Result<RawCaptureFrame> {
@@ -411,7 +430,9 @@ unsafe extern "system" fn mouse_hook_proc(code: i32, wparam: WPARAM, lparam: LPA
                 return CallNextHookEx(HHOOK::default(), code, wparam, lparam);
             }
 
-            // Grabbed: compute delta relative to anchor and suppress locally
+            // Grabbed: compute delta relative to center anchor and suppress locally.
+            // IMPORTANT: Returning LRESULT(1) keeps the OS cursor pinned at (ax, ay) WITHOUT
+            // calling SetCursorPos recursively inside the hook!
             match msg {
                 WM_MOUSEMOVE => {
                     let ax = g.anchor_x.load(Ordering::Relaxed);
@@ -420,7 +441,6 @@ unsafe extern "system" fn mouse_hook_proc(code: i32, wparam: WPARAM, lparam: LPA
                     let dy = (info.pt.y - ay) as f64;
                     if dx != 0.0 || dy != 0.0 {
                         let _ = g.tx.try_send(CapturedLocalInput::MouseMoveRel { dx, dy });
-                        let _ = SetCursorPos(ax, ay);
                     }
                 }
                 WM_LBUTTONDOWN => {
@@ -527,6 +547,24 @@ unsafe extern "system" fn keyboard_hook_proc(code: i32, wparam: WPARAM, lparam: 
                             let _ = g.tx.try_send(CapturedLocalInput::ToggleScreenLock);
                             return LRESULT(1);
                         }
+                    }
+                }
+
+                // Failsafe Triple-Esc emergency ungrab
+                if key == LogicalKey::Escape && g.grabbed.load(Ordering::Relaxed) {
+                    let now = cross_remote_core::discovery::now_ms();
+                    let prev = ESC_LAST_MS.swap(now, Ordering::Relaxed);
+                    let count = if now.saturating_sub(prev) <= 1200 {
+                        ESC_TAP_COUNT.fetch_add(1, Ordering::Relaxed) + 1
+                    } else {
+                        ESC_TAP_COUNT.store(1, Ordering::Relaxed);
+                        1
+                    };
+                    if count >= 3 {
+                        ESC_TAP_COUNT.store(0, Ordering::Relaxed);
+                        g.grabbed.store(false, Ordering::SeqCst);
+                        let _ = g.tx.try_send(CapturedLocalInput::EmergencyRelease);
+                        return LRESULT(1);
                     }
                 }
             }

@@ -234,9 +234,15 @@ impl EdgeSwitchDetector {
         self.hovering_edge = None;
     }
 
-    /// Evaluate cursor position `(x, y)` in virtual desktop coordinates against
-    /// each configured peer placement (supporting per-monitor edges!).
-    pub fn evaluate(&mut self, x: f64, y: f64, now: Instant) -> Option<EdgeCrossTrigger> {
+    /// Evaluate cursor position `(x, y)` in virtual desktop coordinates ONLY against
+    /// the currently connected peer's placement (never phantom/disconnected peers).
+    pub fn evaluate_for_peer(
+        &mut self,
+        active_peer_id: &str,
+        x: f64,
+        y: f64,
+        now: Instant,
+    ) -> Option<EdgeCrossTrigger> {
         if !self.config.enabled || self.config.locked || self.placements.is_empty() {
             self.hovering_edge = None;
             return None;
@@ -250,67 +256,71 @@ impl EdgeSwitchDetector {
         }
 
         let guard = self.config.corner_guard_px as f64;
-        let threshold = 2.0;
+        let threshold = 3.0;
 
-        let mut matched: Option<(&PeerPlacement, f64)> = None;
+        let Some(placement) = self
+            .placements
+            .iter()
+            .find(|p| p.peer_device_id == active_peer_id)
+        else {
+            self.hovering_edge = None;
+            return None;
+        };
 
-        for placement in &self.placements {
-            let bounds = ScreenBounds::resolve_outgoing_edge_bounds(
-                &self.displays,
-                placement.edge,
-                placement.local_display_id,
-            );
+        let bounds = ScreenBounds::resolve_outgoing_edge_bounds(
+            &self.displays,
+            placement.edge,
+            placement.local_display_id,
+        );
 
-            let hit_norm = match placement.edge {
-                EdgeDirection::Left => {
-                    if (x - bounds.min_x as f64).abs() <= threshold
-                        && y >= bounds.min_y as f64 + guard
-                        && y <= bounds.max_y as f64 - guard
-                    {
-                        Some(((y - bounds.min_y as f64) / bounds.height()).clamp(0.0, 1.0))
-                    } else {
-                        None
-                    }
+        let hit_norm = match placement.edge {
+            EdgeDirection::Left => {
+                if x <= bounds.min_x as f64 + threshold
+                    && x >= bounds.min_x as f64 - threshold
+                    && y >= bounds.min_y as f64 + guard
+                    && y <= bounds.max_y as f64 - guard
+                {
+                    Some(((y - bounds.min_y as f64) / bounds.height()).clamp(0.0, 1.0))
+                } else {
+                    None
                 }
-                EdgeDirection::Right => {
-                    if (x - (bounds.max_x as f64 - 1.0)).abs() <= threshold
-                        && y >= bounds.min_y as f64 + guard
-                        && y <= bounds.max_y as f64 - guard
-                    {
-                        Some(((y - bounds.min_y as f64) / bounds.height()).clamp(0.0, 1.0))
-                    } else {
-                        None
-                    }
-                }
-                EdgeDirection::Top => {
-                    if (y - bounds.min_y as f64).abs() <= threshold
-                        && x >= bounds.min_x as f64 + guard
-                        && x <= bounds.max_x as f64 - guard
-                    {
-                        Some(((x - bounds.min_x as f64) / bounds.width()).clamp(0.0, 1.0))
-                    } else {
-                        None
-                    }
-                }
-                EdgeDirection::Bottom => {
-                    if (y - (bounds.max_y as f64 - 1.0)).abs() <= threshold
-                        && x >= bounds.min_x as f64 + guard
-                        && x <= bounds.max_x as f64 - guard
-                    {
-                        Some(((x - bounds.min_x as f64) / bounds.width()).clamp(0.0, 1.0))
-                    } else {
-                        None
-                    }
-                }
-            };
-
-            if let Some(raw_norm) = hit_norm {
-                matched = Some((placement, raw_norm));
-                break;
             }
-        }
+            EdgeDirection::Right => {
+                if x >= bounds.max_x as f64 - 1.0 - threshold
+                    && x <= bounds.max_x as f64 + threshold
+                    && y >= bounds.min_y as f64 + guard
+                    && y <= bounds.max_y as f64 - guard
+                {
+                    Some(((y - bounds.min_y as f64) / bounds.height()).clamp(0.0, 1.0))
+                } else {
+                    None
+                }
+            }
+            EdgeDirection::Top => {
+                if y <= bounds.min_y as f64 + threshold
+                    && y >= bounds.min_y as f64 - threshold
+                    && x >= bounds.min_x as f64 + guard
+                    && x <= bounds.max_x as f64 - guard
+                {
+                    Some(((x - bounds.min_x as f64) / bounds.width()).clamp(0.0, 1.0))
+                } else {
+                    None
+                }
+            }
+            EdgeDirection::Bottom => {
+                if y >= bounds.max_y as f64 - 1.0 - threshold
+                    && y <= bounds.max_y as f64 + threshold
+                    && x >= bounds.min_x as f64 + guard
+                    && x <= bounds.max_x as f64 - guard
+                {
+                    Some(((x - bounds.min_x as f64) / bounds.width()).clamp(0.0, 1.0))
+                } else {
+                    None
+                }
+            }
+        };
 
-        let Some((placement, raw_norm)) = matched else {
+        let Some(raw_norm) = hit_norm else {
             self.hovering_edge = None;
             return None;
         };
@@ -344,6 +354,11 @@ impl EdgeSwitchDetector {
         }
 
         None
+    }
+
+    pub fn evaluate(&mut self, x: f64, y: f64, now: Instant) -> Option<EdgeCrossTrigger> {
+        let first_id = self.placements.first().map(|p| p.peer_device_id.clone())?;
+        self.evaluate_for_peer(&first_id, x, y, now)
     }
 }
 

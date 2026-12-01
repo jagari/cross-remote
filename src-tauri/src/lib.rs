@@ -88,6 +88,11 @@ pub fn run() {
             commands::get_diagnostics,
             commands::hide_main_window,
         ])
-        .run(tauri::generate_context!())
-        .expect("error while running Cross Remote");
+        .build(tauri::generate_context!())
+        .expect("error while building Cross Remote")
+        .run(|_app_handle, event| {
+            if let tauri::RunEvent::Exit = event {
+                cross_remote_native::exit_cursor_grab();
+            }
+        });
 }

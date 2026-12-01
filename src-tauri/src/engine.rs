@@ -7,7 +7,8 @@ use cross_remote_core::discovery::{
 };
 use cross_remote_core::keymap::translate_key_for_peer;
 use cross_remote_core::layout::{
-    compute_entry_coordinates, EdgeSwitchDetector, PeerPlacement, ScreenBounds,
+    compute_entry_coordinates, has_neighbor_on_edge, EdgeSwitchDetector, PeerPlacement,
+    ScreenBounds,
 };
 use cross_remote_core::network::{
     accept_encrypted, connect_direct_addr, connect_smart, EstablishedConnection,
@@ -21,9 +22,9 @@ use cross_remote_core::relay::connect_via_relay;
 use cross_remote_native::clipboard::ClipboardBridge;
 use cross_remote_native::encoder::AdaptiveFrameEncoder;
 use cross_remote_native::{
-    capture_display, check_permissions, get_cursor_position, inject_input, list_displays,
-    set_cursor_visible, set_launch_at_login, start_input_hook, warp_cursor, CapturedLocalInput,
-    PermissionStatus,
+    capture_display, check_permissions, enter_cursor_grab, exit_cursor_grab, get_cursor_position,
+    inject_input, list_displays, set_launch_at_login, start_input_hook, warp_cursor,
+    CapturedLocalInput, PermissionStatus,
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -207,8 +208,8 @@ pub struct EngineState {
     remote_capture_stop: Arc<Mutex<Option<oneshot::Sender<()>>>>,
     remote_video_cfg: Arc<RwLock<RemoteVideoConfig>>,
     relay_host_stop: Arc<Mutex<Option<oneshot::Sender<()>>>>,
-    /// Tracks `(return_edge, entered_display_id, controller_return_display_id)` when peer controls us.
-    peer_entry_state: Arc<Mutex<Option<(EdgeDirection, Option<u32>, Option<u32>)>>>,
+    /// Tracks `(return_edge, entered_display_id, controller_return_display_id, entered_at, virtual_x, virtual_y)` when peer controls us.
+    peer_entry_state: Arc<Mutex<Option<(EdgeDirection, Option<u32>, Option<u32>, Instant, f64, f64)>>>,
     /// Stuck-key guard: track keys/buttons currently pressed on either direction.
     outgoing_pressed_keys: Arc<Mutex<HashSet<LogicalKey>>>,
     outgoing_pressed_buttons: Arc<Mutex<HashSet<MouseButton>>>,
@@ -547,18 +548,29 @@ impl EngineState {
             while let Some(ev) = async_rx.recv().await {
                 match ev {
                     CapturedLocalInput::LocalCursorPos { x, y } => {
-                        let trigger = {
-                            let mut det = engine.edge_detector.lock().await;
-                            det.evaluate(x, y, Instant::now())
+                        // Only evaluate edge switching when actively connected to a peer
+                        let active_peer_id = {
+                            let snap = engine.session_snapshot.read().await;
+                            if snap.connected && !snap.controlling_peer {
+                                snap.peer.as_ref().map(|p| p.device_id.clone())
+                            } else {
+                                None
+                            }
                         };
-                        if let Some(t) = trigger {
-                            engine
-                                .hand_off_cursor_to_peer(
-                                    t.edge,
-                                    t.edge_pos_norm,
-                                    t.target_display_id,
-                                )
-                                .await;
+                        if let Some(pid) = active_peer_id {
+                            let trigger = {
+                                let mut det = engine.edge_detector.lock().await;
+                                det.evaluate_for_peer(&pid, x, y, Instant::now())
+                            };
+                            if let Some(t) = trigger {
+                                engine
+                                    .hand_off_cursor_to_peer(
+                                        t.edge,
+                                        t.edge_pos_norm,
+                                        t.target_display_id,
+                                    )
+                                    .await;
+                            }
                         }
                     }
                     CapturedLocalInput::MouseMoveRel { dx, dy } => {
@@ -816,8 +828,10 @@ impl EngineState {
         if !connected {
             return;
         }
+        // Anchor cursor to display center BEFORE enabling input_grabbed so the warp move
+        // is never misinterpreted as a user delta.
+        enter_cursor_grab();
         self.input_grabbed.store(true, Ordering::SeqCst);
-        set_cursor_visible(false);
         self.send_to_peer(Message::EnterScreen {
             from_edge: edge,
             edge_pos_norm,
@@ -833,13 +847,13 @@ impl EngineState {
     pub async fn reclaim_local_cursor(&self, warp_to: Option<(f64, f64)>) {
         self.flush_outgoing_inputs().await;
         self.input_grabbed.store(false, Ordering::SeqCst);
-        set_cursor_visible(true);
+        exit_cursor_grab();
         if let Some((x, y)) = warp_to {
             let _ = warp_cursor(x, y);
         }
         {
             let mut det = self.edge_detector.lock().await;
-            det.set_cooldown(Duration::from_millis(250));
+            det.set_cooldown(Duration::from_millis(300));
         }
         let mut snap = self.session_snapshot.write().await;
         snap.controlling_peer = false;
@@ -1147,6 +1161,15 @@ impl EngineState {
             incoming
         };
 
+        if peer_profile.protocol_version != PROTOCOL_VERSION {
+            bail!(
+                "App version mismatch (local protocol v{}, {} uses v{}). Please update Cross Remote to the latest version on both computers.",
+                PROTOCOL_VERSION,
+                peer_profile.name,
+                peer_profile.protocol_version
+            );
+        }
+
         let already_trusted = self
             .config
             .read()
@@ -1266,6 +1289,22 @@ impl EngineState {
                     local_display_id: None,
                     target_display_id: primary_peer_disp,
                 });
+                let placements_clone = cfg.placements.clone();
+                let _ = cfg.save();
+                drop(cfg);
+                self.edge_detector
+                    .lock()
+                    .await
+                    .update_placements(placements_clone);
+            }
+        }
+
+        // Clean up any legacy phantom "default-peer" placement entries
+        {
+            let mut cfg = self.config.write().await;
+            let before = cfg.placements.len();
+            cfg.placements.retain(|p| p.peer_device_id != "default-peer");
+            if cfg.placements.len() != before {
                 let placements_clone = cfg.placements.clone();
                 let _ = cfg.save();
                 drop(cfg);
@@ -1540,6 +1579,9 @@ impl EngineState {
                     from_edge.opposite(),
                     chosen_display_id,
                     return_target_disp,
+                    Instant::now(),
+                    x,
+                    y,
                 ));
                 let mut snap = self.session_snapshot.write().await;
                 snap.peer_controlling_us = true;
@@ -1609,7 +1651,6 @@ impl EngineState {
             }
             Message::Input(event) => {
                 self.input_events_received.fetch_add(1, Ordering::Relaxed);
-                // Track pressed keys/buttons for stuck-key protection
                 match event {
                     InputEvent::Key { key, pressed } => {
                         let mut set = self.injected_pressed_keys.lock().await;
@@ -1634,64 +1675,76 @@ impl EngineState {
                 let _ = inject_input(event, &displays);
 
                 if let InputEvent::MouseMoveRel { dx, dy } = event {
-                    let entry_state = *self.peer_entry_state.lock().await;
-                    if let (Some((edge, entered_disp_id, return_target_disp)), Some((cx, cy))) =
-                        (entry_state, get_cursor_position())
+                    let mut guard = self.peer_entry_state.lock().await;
+                    if let Some((edge, entered_disp_id, return_target_disp, entered_at, vx, vy)) =
+                        guard.as_mut()
                     {
-                        let bounds = ScreenBounds::resolve_outgoing_edge_bounds(
-                            &displays,
-                            edge,
-                            entered_disp_id,
-                        );
-                        let crossed_back = match edge {
-                            EdgeDirection::Left => {
-                                (cx - bounds.min_x as f64).abs() <= 2.0
-                                    && cy >= bounds.min_y as f64
-                                    && cy <= bounds.max_y as f64
-                                    && dx < -1.0
+                        let edge_val = *edge;
+                        let entered_id = *entered_disp_id;
+                        let return_target = *return_target_disp;
+                        let desktop_bounds = ScreenBounds::from_displays(&displays);
+
+                        // Sync virtual cursor with actual OS cursor when available, then advance by (dx, dy)
+                        if let Some((os_x, os_y)) = get_cursor_position() {
+                            if (os_x - *vx).abs() > 24.0 || (os_y - *vy).abs() > 24.0 {
+                                *vx = os_x;
+                                *vy = os_y;
                             }
-                            EdgeDirection::Right => {
-                                (cx - (bounds.max_x as f64 - 1.0)).abs() <= 2.0
-                                    && cy >= bounds.min_y as f64
-                                    && cy <= bounds.max_y as f64
-                                    && dx > 1.0
-                            }
-                            EdgeDirection::Top => {
-                                (cy - bounds.min_y as f64).abs() <= 2.0
-                                    && cx >= bounds.min_x as f64
-                                    && cx <= bounds.max_x as f64
-                                    && dy < -1.0
-                            }
-                            EdgeDirection::Bottom => {
-                                (cy - (bounds.max_y as f64 - 1.0)).abs() <= 2.0
-                                    && cx >= bounds.min_x as f64
-                                    && cx <= bounds.max_x as f64
-                                    && dy > 1.0
-                            }
-                        };
-                        if crossed_back {
-                            let edge_pos_norm = match edge {
-                                EdgeDirection::Left | EdgeDirection::Right => {
-                                    ((cy - bounds.min_y as f64) / bounds.height()).clamp(0.02, 0.98)
+                        }
+                        let next_x = *vx + dx;
+                        let next_y = *vy + dy;
+                        *vx = next_x.clamp(desktop_bounds.min_x as f64, (desktop_bounds.max_x - 1) as f64);
+                        *vy = next_y.clamp(desktop_bounds.min_y as f64, (desktop_bounds.max_y - 1) as f64);
+
+                        // Avoid immediate bounce-back within 250ms of entering
+                        if entered_at.elapsed() >= Duration::from_millis(250) {
+                            // If the entered monitor has another local monitor adjacent on `edge_val`,
+                            // allow moving freely onto that monitor and return at the outer desktop edge.
+                            let target_disp = entered_id
+                                .and_then(|id| displays.iter().find(|d| d.id == id))
+                                .or_else(|| displays.iter().find(|d| d.is_primary))
+                                .or_else(|| displays.first());
+                            let return_bounds = match target_disp {
+                                Some(d) if !has_neighbor_on_edge(&displays, d, edge_val) => {
+                                    ScreenBounds::from_display(d)
                                 }
-                                EdgeDirection::Top | EdgeDirection::Bottom => {
-                                    ((cx - bounds.min_x as f64) / bounds.width()).clamp(0.02, 0.98)
-                                }
+                                _ => desktop_bounds,
                             };
-                            self.flush_injected_inputs().await;
-                            *self.peer_entry_state.lock().await = None;
-                            {
-                                let mut snap = self.session_snapshot.write().await;
-                                snap.peer_controlling_us = false;
-                                self.emit_session(&snap);
+
+                            let crossed_back = match edge_val {
+                                EdgeDirection::Left => next_x < return_bounds.min_x as f64 && dx < 0.0,
+                                EdgeDirection::Right => next_x > (return_bounds.max_x - 1) as f64 && dx > 0.0,
+                                EdgeDirection::Top => next_y < return_bounds.min_y as f64 && dy < 0.0,
+                                EdgeDirection::Bottom => next_y > (return_bounds.max_y - 1) as f64 && dy > 0.0,
+                            };
+
+                            if crossed_back {
+                                let edge_pos_norm = match edge_val {
+                                    EdgeDirection::Left | EdgeDirection::Right => {
+                                        ((*vy - return_bounds.min_y as f64) / return_bounds.height())
+                                            .clamp(0.02, 0.98)
+                                    }
+                                    EdgeDirection::Top | EdgeDirection::Bottom => {
+                                        ((*vx - return_bounds.min_x as f64) / return_bounds.width())
+                                            .clamp(0.02, 0.98)
+                                    }
+                                };
+                                *guard = None;
+                                drop(guard);
+                                self.flush_injected_inputs().await;
+                                {
+                                    let mut snap = self.session_snapshot.write().await;
+                                    snap.peer_controlling_us = false;
+                                    self.emit_session(&snap);
+                                }
+                                let _ = reply_tx
+                                    .send(Message::LeaveScreen {
+                                        exit_edge: edge_val,
+                                        edge_pos_norm,
+                                        target_display_id: return_target,
+                                    })
+                                    .await;
                             }
-                            let _ = reply_tx
-                                .send(Message::LeaveScreen {
-                                    exit_edge: edge,
-                                    edge_pos_norm,
-                                    target_display_id: return_target_disp,
-                                })
-                                .await;
                         }
                     }
                 }

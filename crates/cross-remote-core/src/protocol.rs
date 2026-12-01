@@ -1,6 +1,6 @@
 use serde::{Deserialize, Serialize};
 
-pub const PROTOCOL_VERSION: u16 = 1;
+pub const PROTOCOL_VERSION: u16 = 2;
 pub const DEFAULT_CONTROL_PORT: u16 = 24800;
 pub const DEFAULT_DISCOVERY_PORT: u16 = 24801;
 pub const DEFAULT_RELAY_PORT: u16 = 24802;

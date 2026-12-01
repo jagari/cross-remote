@@ -4,7 +4,7 @@ use cross_remote_core::protocol::{DisplayInfo, InputEvent, LogicalKey, MouseButt
 use std::ffi::{c_char, c_void, CString};
 use std::process::Command;
 use std::ptr;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, AtomicU64, Ordering};
 use std::sync::mpsc::SyncSender;
 use std::sync::Arc;
 use tracing::{debug, error, warn};
@@ -107,6 +107,7 @@ extern "C" {
     fn CGDisplayBounds(display: CGDirectDisplayID) -> CGRect;
     fn CGDisplayPixelsWide(display: CGDirectDisplayID) -> usize;
     fn CGWarpMouseCursorPosition(new_cursor_position: CGPoint) -> CGError;
+    fn CGSetLocalEventsSuppressionInterval(seconds: f64) -> CGError;
     fn CGAssociateMouseAndMouseCursorPosition(connected: i32) -> CGError;
     fn CGDisplayHideCursor(display: CGDirectDisplayID) -> CGError;
     fn CGDisplayShowCursor(display: CGDirectDisplayID) -> CGError;
@@ -186,6 +187,11 @@ const RTLD_DEFAULT: *mut c_void = (-2isize) as *mut c_void;
 static INJECTED_MOD_FLAGS: AtomicU64 = AtomicU64::new(0);
 static INJECTED_LEFT_DOWN: AtomicBool = AtomicBool::new(false);
 static INJECTED_RIGHT_DOWN: AtomicBool = AtomicBool::new(false);
+static CURSOR_HIDDEN: AtomicBool = AtomicBool::new(false);
+static GRAB_ANCHOR_X: AtomicI64 = AtomicI64::new(640);
+static GRAB_ANCHOR_Y: AtomicI64 = AtomicI64::new(360);
+static ESC_TAP_COUNT: AtomicU32 = AtomicU32::new(0);
+static ESC_LAST_MS: AtomicU64 = AtomicU64::new(0);
 
 pub fn list_displays() -> Vec<DisplayInfo> {
     let mut ids = [0u32; 16];
@@ -278,20 +284,37 @@ pub fn get_cursor_position() -> Option<(f64, f64)> {
 
 pub fn warp_cursor(x: f64, y: f64) -> Result<()> {
     unsafe {
+        let _ = CGSetLocalEventsSuppressionInterval(0.0);
         CGWarpMouseCursorPosition(CGPoint { x, y });
     }
     Ok(())
 }
 
-pub fn set_cursor_visible(visible: bool) {
+pub fn enter_cursor_grab() {
     unsafe {
         let main = CGMainDisplayID();
-        if visible {
-            CGAssociateMouseAndMouseCursorPosition(1);
-            CGDisplayShowCursor(main);
-        } else {
-            CGAssociateMouseAndMouseCursorPosition(0);
+        let bounds = CGDisplayBounds(main);
+        let cx = bounds.origin.x + bounds.size.width / 2.0;
+        let cy = bounds.origin.y + bounds.size.height / 2.0;
+        GRAB_ANCHOR_X.store(cx.round() as i64, Ordering::SeqCst);
+        GRAB_ANCHOR_Y.store(cy.round() as i64, Ordering::SeqCst);
+        let _ = CGSetLocalEventsSuppressionInterval(0.0);
+        // Keep physical mouse associated (1) so the cursor can NEVER freeze if the app exits;
+        // warp to display center and suppress movement in the event tap instead.
+        CGAssociateMouseAndMouseCursorPosition(1);
+        CGWarpMouseCursorPosition(CGPoint { x: cx, y: cy });
+        if !CURSOR_HIDDEN.swap(true, Ordering::SeqCst) {
             CGDisplayHideCursor(main);
+        }
+    }
+}
+
+pub fn exit_cursor_grab() {
+    unsafe {
+        let main = CGMainDisplayID();
+        CGAssociateMouseAndMouseCursorPosition(1);
+        if CURSOR_HIDDEN.swap(false, Ordering::SeqCst) {
+            CGDisplayShowCursor(main);
         }
     }
 }
@@ -600,7 +623,7 @@ extern "C" fn event_tap_callback(
         if has_shortcut_mods(flags) {
             if key == LogicalKey::Escape {
                 ctx.grabbed.store(false, Ordering::SeqCst);
-                set_cursor_visible(true);
+                exit_cursor_grab();
                 let _ = ctx.tx.try_send(CapturedLocalInput::EmergencyRelease);
                 return ptr::null_mut();
             }
@@ -613,6 +636,25 @@ extern "C" fn event_tap_callback(
                     let _ = ctx.tx.try_send(CapturedLocalInput::ToggleScreenLock);
                     return ptr::null_mut();
                 }
+            }
+        }
+
+        // Failsafe Triple-Esc emergency ungrab (works even if modifier keys are stuck)
+        if key == LogicalKey::Escape && ctx.grabbed.load(Ordering::Relaxed) {
+            let now = cross_remote_core::discovery::now_ms();
+            let prev = ESC_LAST_MS.swap(now, Ordering::Relaxed);
+            let count = if now.saturating_sub(prev) <= 1200 {
+                ESC_TAP_COUNT.fetch_add(1, Ordering::Relaxed) + 1
+            } else {
+                ESC_TAP_COUNT.store(1, Ordering::Relaxed);
+                1
+            };
+            if count >= 3 {
+                ESC_TAP_COUNT.store(0, Ordering::Relaxed);
+                ctx.grabbed.store(false, Ordering::SeqCst);
+                exit_cursor_grab();
+                let _ = ctx.tx.try_send(CapturedLocalInput::EmergencyRelease);
+                return ptr::null_mut();
             }
         }
     }
@@ -632,16 +674,28 @@ extern "C" fn event_tap_callback(
         return event;
     }
 
-    // Grabbed mode: intercept and forward input to peer, suppress locally
+    // Grabbed mode: intercept and forward input to peer, suppress locally while keeping cursor anchored at center
     match event_type {
         K_CG_EVENT_MOUSE_MOVED
         | K_CG_EVENT_LEFT_MOUSE_DRAGGED
         | K_CG_EVENT_RIGHT_MOUSE_DRAGGED
         | K_CG_EVENT_OTHER_MOUSE_DRAGGED => {
-            let dx = unsafe { CGEventGetIntegerValueField(event, K_CG_MOUSE_EVENT_DELTA_X) } as f64;
-            let dy = unsafe { CGEventGetIntegerValueField(event, K_CG_MOUSE_EVENT_DELTA_Y) } as f64;
+            let ax = GRAB_ANCHOR_X.load(Ordering::Relaxed) as f64;
+            let ay = GRAB_ANCHOR_Y.load(Ordering::Relaxed) as f64;
+            let mut dx = unsafe { CGEventGetIntegerValueField(event, K_CG_MOUSE_EVENT_DELTA_X) } as f64;
+            let mut dy = unsafe { CGEventGetIntegerValueField(event, K_CG_MOUSE_EVENT_DELTA_Y) } as f64;
+            let pt = unsafe { CGEventGetLocation(event) };
+            if dx == 0.0 && dy == 0.0 {
+                dx = pt.x - ax;
+                dy = pt.y - ay;
+            }
             if dx != 0.0 || dy != 0.0 {
                 let _ = ctx.tx.try_send(CapturedLocalInput::MouseMoveRel { dx, dy });
+                if (pt.x - ax).abs() > 1.0 || (pt.y - ay).abs() > 1.0 {
+                    unsafe {
+                        CGWarpMouseCursorPosition(CGPoint { x: ax, y: ay });
+                    }
+                }
             }
         }
         K_CG_EVENT_LEFT_MOUSE_DOWN => {
@@ -706,7 +760,7 @@ extern "C" fn event_tap_callback(
                     || (flags & K_CG_EVENT_FLAG_MASK_COMMAND != 0))
             {
                 ctx.grabbed.store(false, Ordering::SeqCst);
-                set_cursor_visible(true);
+                exit_cursor_grab();
                 let _ = ctx.tx.try_send(CapturedLocalInput::EmergencyRelease);
                 return ptr::null_mut();
             }

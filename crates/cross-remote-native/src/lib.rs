@@ -134,18 +134,33 @@ pub fn warp_cursor(x: f64, y: f64) -> Result<()> {
     }
 }
 
-pub fn set_cursor_visible(visible: bool) {
+pub fn enter_cursor_grab() {
     #[cfg(target_os = "macos")]
     {
-        macos::set_cursor_visible(visible);
+        macos::enter_cursor_grab();
     }
     #[cfg(target_os = "windows")]
     {
-        windows::set_cursor_visible(visible);
+        windows::enter_cursor_grab();
     }
-    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+}
+
+pub fn exit_cursor_grab() {
+    #[cfg(target_os = "macos")]
     {
-        let _ = visible;
+        macos::exit_cursor_grab();
+    }
+    #[cfg(target_os = "windows")]
+    {
+        windows::exit_cursor_grab();
+    }
+}
+
+pub fn set_cursor_visible(visible: bool) {
+    if visible {
+        exit_cursor_grab();
+    } else {
+        enter_cursor_grab();
     }
 }
 
