@@ -8,7 +8,7 @@ members = [
 ]
 
 [workspace.package]
-version = "0.4.2"
+version = "0.5.0"
 edition = "2021"
 authors = ["Cross Remote"]
 license = "MIT"
@@ -36,3 +36,4 @@ base64 = "0.22"
 bytes = "1"
 arboard = "3"
 image = { version = "0.25", default-features = false, features = ["jpeg", "png"] }
+jpeg-encoder = "0.6"

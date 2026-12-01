@@ -684,7 +684,7 @@ dependencies = [
 
 [[package]]
 name = "cross-remote-app"
-version = "0.4.2"
+version = "0.5.0"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -707,7 +707,7 @@ dependencies = [
 
 [[package]]
 name = "cross-remote-core"
-version = "0.4.2"
+version = "0.5.0"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -732,12 +732,13 @@ dependencies = [
 
 [[package]]
 name = "cross-remote-native"
-version = "0.4.2"
+version = "0.5.0"
 dependencies = [
  "anyhow",
  "arboard",
  "cross-remote-core",
  "image",
+ "jpeg-encoder",
  "serde",
  "sha2 0.10.9",
  "tracing",
@@ -746,7 +747,7 @@ dependencies = [
 
 [[package]]
 name = "cross-remote-relay"
-version = "0.4.2"
+version = "0.5.0"
 dependencies = [
  "anyhow",
  "bytes",
@@ -2277,6 +2278,12 @@ dependencies = [
  "quote",
  "syn 2.0.119",
 ]
+
+[[package]]
+name = "jpeg-encoder"
+version = "0.6.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "b454d911ac55068f53495488d8ccd0646eaa540c033a28ee15b07838afafb01f"
 
 [[package]]
 name = "js-sys"

@@ -206,6 +206,25 @@ export interface Translations {
     launchAtLoginDesc: string;
     globalShortcutsTitle: string;
     globalShortcutsDesc: string;
+    replayTutorialBtn: string;
+  };
+  onboarding: {
+    skip: string;
+    prev: string;
+    next: string;
+    getStarted: string;
+    step1Title: string;
+    step1Subtitle: string;
+    step1Bullets: [string, string, string];
+    step2Title: string;
+    step2Subtitle: string;
+    step2Bullets: [string, string, string];
+    step3Title: string;
+    step3Subtitle: string;
+    step3Bullets: [string, string, string];
+    step4Title: string;
+    step4Subtitle: string;
+    step4ReadyHint: string;
   };
   diagnostics: {
     title: string;
@@ -465,6 +484,37 @@ export const DICT: Record<ResolvedLang, Translations> = {
       launchAtLoginDesc: "부팅 후 창을 띄우지 않고 트레이에서 조용히 시작합니다.",
       globalShortcutsTitle: "글로벌 단축키 활성화",
       globalShortcutsDesc: "⌘+⌥+S / Ctrl+Alt+S(커서 전환), ⌘+⌥+L / Ctrl+Alt+L(화면 잠금) 사용",
+      replayTutorialBtn: "시작 튜토리얼 다시 보기",
+    },
+    onboarding: {
+      skip: "건너뛰기",
+      prev: "이전",
+      next: "다음",
+      getStarted: "시작하기",
+      step1Title: "Cross Remote에 오신 것을 환영합니다",
+      step1Subtitle: "Mac과 Windows를 하나의 작업 공간처럼 자연스럽게 연결해 보세요.",
+      step1Bullets: [
+        "하나의 마우스·키보드로 화면 경계를 부드럽게 넘나들기",
+        "같은 네트워크는 물론 외부에서도 저지연 암호화 원격 데스크톱",
+        "텍스트·스크린샷 자동 클립보드 공유 및 드래그 앤 드롭 파일 전송",
+      ],
+      step2Title: "케이블만 꽂거나 같은 Wi-Fi면 자동 연결",
+      step2Subtitle: "복잡한 설정 없이 주변 Mac·Windows 기기를 자동으로 찾습니다.",
+      step2Bullets: [
+        "USB-C / Thunderbolt / 유선 이더넷 연결 시 Wi-Fi보다 자동으로 우선 선택",
+        "최초 1회 6자리 보안 PIN 확인 (X25519 + ChaCha20-Poly1305 종단간 암호화)",
+        "연결한 PC는 ‘내 저장된 기기’에 자동 등록되어 다음부터 원클릭·자동 재연결",
+      ],
+      step3Title: "멀티 모니터 배치 & 핵심 단축키",
+      step3Subtitle: "주 모니터와 서브 모니터 중 연결할 화면을 자유롭게 지정할 수 있습니다.",
+      step3Bullets: [
+        "한쪽 OS에서 디스플레이 방향·모니터를 바꾸면 상대 앱에 거울 대칭 실시간 동기화",
+        "커서 즉시 전환: ⌘+⌥+S (Mac) / Ctrl+Alt+S (Windows) · 화면 잠금: +L",
+        "비상 시 언제든 Esc를 빠르게 3번 누르면 즉시 이 컴퓨터로 커서 복귀",
+      ],
+      step4Title: "초저지연 원격 화면 & 권한 준비",
+      step4Subtitle: "고속 바이너리 스트리밍과 자동 업데이트로 항상 쾌적하게 유지됩니다.",
+      step4ReadyHint: "준비가 완료되었습니다! 양쪽 PC에서 Cross Remote를 켜고 연결해 보세요.",
     },
     diagnostics: {
       title: "헬스 및 진단",
@@ -723,6 +773,37 @@ export const DICT: Record<ResolvedLang, Translations> = {
       launchAtLoginDesc: "Automatically start quietly in the background when you sign in.",
       globalShortcutsTitle: "Enable Global Hotkeys",
       globalShortcutsDesc: "Use ⌘+⌥+S / Ctrl+Alt+S (switch cursor) and ⌘+⌥+L / Ctrl+Alt+L (lock screen).",
+      replayTutorialBtn: "Replay Welcome Tutorial",
+    },
+    onboarding: {
+      skip: "Skip",
+      prev: "Back",
+      next: "Next",
+      getStarted: "Get Started",
+      step1Title: "Welcome to Cross Remote",
+      step1Subtitle: "Use your Mac and Windows PC together as one seamless workspace.",
+      step1Bullets: [
+        "Glide a single mouse & keyboard smoothly across screen edges",
+        "Low-latency encrypted Remote Desktop on LAN or from anywhere",
+        "Instant text/image clipboard sync & drag-and-drop file transfer",
+      ],
+      step2Title: "Zero-Friction Wired & Wireless Connection",
+      step2Subtitle: "Nearby Macs and Windows PCs appear automatically with zero setup.",
+      step2Bullets: [
+        "USB-C, Thunderbolt, and Ethernet links automatically take priority over Wi-Fi",
+        "One-time 6-digit security PIN with X25519 + ChaCha20-Poly1305 E2EE",
+        "Connected PCs save to My Devices for one-click & automatic reconnection",
+      ],
+      step3Title: "Multi-Monitor Layout & Essential Shortcuts",
+      step3Subtitle: "Pick exactly which primary or sub monitor bridges across your desk.",
+      step3Bullets: [
+        "Changing display side or target monitor mirrors live on the connected peer",
+        "Instant cursor switch: ⌘+⌥+S (Mac) / Ctrl+Alt+S (Win) · Lock screen: +L",
+        "Triple-tap Esc anytime to immediately reclaim your local cursor",
+      ],
+      step4Title: "High-Speed Remote Desktop & Permissions",
+      step4Subtitle: "SIMD-accelerated binary streaming and silent in-app updates built in.",
+      step4ReadyHint: "You're all set! Open Cross Remote on your other PC to connect.",
     },
     diagnostics: {
       title: "Health & Diagnostics",

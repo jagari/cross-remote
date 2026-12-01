@@ -70,6 +70,7 @@ export const api = {
     invoke<void>("download_and_install_update", { info }),
   getDiagnostics: () => invoke<DiagnosticsReport>("get_diagnostics"),
   hideMainWindow: () => invoke<void>("hide_main_window"),
+  getLatestRemoteFrame: () => invoke<ArrayBuffer>("get_latest_remote_frame"),
   listenEvent: <T>(name: string, cb: (payload: T) => void): Promise<UnlistenFn> =>
     listen<T>(name, (ev) => cb(ev.payload)),
 };

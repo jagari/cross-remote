@@ -319,25 +319,26 @@ pub fn exit_cursor_grab() {
     }
 }
 
-/// Captures a display via dynamic CoreGraphics `CGDisplayCreateImage` when available,
-/// with an automatic fallback to macOS `screencapture` CLI for newer macOS SDKs.
-pub fn capture_display(display_index: u32) -> Result<RawCaptureFrame> {
+/// Captures a display via dynamic CoreGraphics `CGDisplayCreateImage` with single-pass
+/// BGRA->RGB downsampling directly into `max_width`, falling back to `screencapture` CLI if needed.
+pub fn capture_display(display_index: u32, max_width: u32) -> Result<RawCaptureFrame> {
     let displays = list_displays();
     let target = displays
         .get(display_index as usize)
         .or_else(|| displays.first())
         .context("no displays available")?;
 
-    // Fast path: dynamically resolved CGDisplayCreateImage
-    if let Ok(frame) = capture_via_cg_display_image(target.id) {
+    if let Ok(frame) = capture_via_cg_display_image(target.id, max_width) {
         return Ok(frame);
     }
 
-    // Fallback path: macOS built-in screencapture utility (works on all macOS versions)
-    capture_via_screencapture_cli(display_index + 1)
+    capture_via_screencapture_cli(display_index + 1, max_width)
 }
 
-fn capture_via_cg_display_image(display_id: CGDirectDisplayID) -> Result<RawCaptureFrame> {
+fn capture_via_cg_display_image(
+    display_id: CGDirectDisplayID,
+    max_width: u32,
+) -> Result<RawCaptureFrame> {
     type FnCreateImage = unsafe extern "C" fn(CGDirectDisplayID) -> CGImageRef;
     let sym_name = CString::new("CGDisplayCreateImage")?;
     let sym = unsafe { dlsym(RTLD_DEFAULT, sym_name.as_ptr()) };
@@ -351,11 +352,11 @@ fn capture_via_cg_display_image(display_id: CGDirectDisplayID) -> Result<RawCapt
     }
 
     let result = (|| -> Result<RawCaptureFrame> {
-        let width = unsafe { CGImageGetWidth(image) };
-        let height = unsafe { CGImageGetHeight(image) };
+        let src_w = unsafe { CGImageGetWidth(image) };
+        let src_h = unsafe { CGImageGetHeight(image) };
         let bytes_per_row = unsafe { CGImageGetBytesPerRow(image) };
         let provider = unsafe { CGImageGetDataProvider(image) };
-        if provider.is_null() || width == 0 || height == 0 {
+        if provider.is_null() || src_w == 0 || src_h == 0 {
             bail!("invalid CGImage metadata");
         }
         let data_ref = unsafe { CGDataProviderCopyData(provider) };
@@ -367,27 +368,56 @@ fn capture_via_cg_display_image(display_id: CGDirectDisplayID) -> Result<RawCapt
         let len = unsafe { CFDataGetLength(data_ref) } as usize;
         let slice = unsafe { std::slice::from_raw_parts(ptr, len) };
 
-        let mut rgba = vec![0u8; width * height * 4];
-        for y in 0..height {
-            let src_row = &slice[y * bytes_per_row..];
-            let dst_row = &mut rgba[y * width * 4..(y + 1) * width * 4];
-            for x in 0..width {
-                let s = x * 4;
-                if s + 3 < src_row.len() {
-                    // macOS CGImage is BGRA little-endian
-                    dst_row[s] = src_row[s + 2];
-                    dst_row[s + 1] = src_row[s + 1];
-                    dst_row[s + 2] = src_row[s];
-                    dst_row[s + 3] = 255;
+        let (out_w, out_h) = if max_width > 0 && src_w > max_width as usize {
+            let w = max_width as usize;
+            let h = ((src_h as f64) * (w as f64 / src_w as f64))
+                .round()
+                .max(1.0) as usize;
+            (w, h)
+        } else {
+            (src_w, src_h)
+        };
+
+        // Single-pass BGRA -> RGB + optional downsampling (avoids huge RGBA copy + software resize)
+        let mut rgb = vec![0u8; out_w * out_h * 3];
+        if out_w == src_w && out_h == src_h {
+            for y in 0..out_h {
+                let src_row = &slice[y * bytes_per_row..];
+                let dst_row = &mut rgb[y * out_w * 3..(y + 1) * out_w * 3];
+                for x in 0..out_w {
+                    let s = x * 4;
+                    let d = x * 3;
+                    if s + 2 < src_row.len() {
+                        dst_row[d] = src_row[s + 2];
+                        dst_row[d + 1] = src_row[s + 1];
+                        dst_row[d + 2] = src_row[s];
+                    }
+                }
+            }
+        } else {
+            let x_lut: Vec<usize> = (0..out_w)
+                .map(|x| ((x * src_w) / out_w).min(src_w - 1) * 4)
+                .collect();
+            for y in 0..out_h {
+                let sy = ((y * src_h) / out_h).min(src_h - 1);
+                let src_row = &slice[sy * bytes_per_row..];
+                let dst_row = &mut rgb[y * out_w * 3..(y + 1) * out_w * 3];
+                for (x, &sx4) in x_lut.iter().enumerate() {
+                    let d = x * 3;
+                    if sx4 + 2 < src_row.len() {
+                        dst_row[d] = src_row[sx4 + 2];
+                        dst_row[d + 1] = src_row[sx4 + 1];
+                        dst_row[d + 2] = src_row[sx4];
+                    }
                 }
             }
         }
 
         unsafe { CFRelease(data_ref) };
         Ok(RawCaptureFrame {
-            width: width as u32,
-            height: height as u32,
-            rgba,
+            width: out_w as u32,
+            height: out_h as u32,
+            rgb,
         })
     })();
 
@@ -395,7 +425,7 @@ fn capture_via_cg_display_image(display_id: CGDirectDisplayID) -> Result<RawCapt
     result
 }
 
-fn capture_via_screencapture_cli(display_one_based: u32) -> Result<RawCaptureFrame> {
+fn capture_via_screencapture_cli(display_one_based: u32, max_width: u32) -> Result<RawCaptureFrame> {
     let tmp_path = std::env::temp_dir().join(format!(
         "cross_remote_cap_{}_{}.jpg",
         std::process::id(),
@@ -420,12 +450,19 @@ fn capture_via_screencapture_cli(display_one_based: u32) -> Result<RawCaptureFra
 
     let bytes = std::fs::read(&tmp_path)?;
     let _ = std::fs::remove_file(&tmp_path);
-    let img = image::load_from_memory(&bytes)?.to_rgba8();
-    let (w, h) = img.dimensions();
+    let mut dyn_img = image::load_from_memory(&bytes)?;
+    if max_width > 0 && dyn_img.width() > max_width {
+        let new_h = ((dyn_img.height() as f64) * (max_width as f64 / dyn_img.width() as f64))
+            .round()
+            .max(1.0) as u32;
+        dyn_img = dyn_img.resize_exact(max_width, new_h, image::imageops::FilterType::Nearest);
+    }
+    let rgb_img = dyn_img.to_rgb8();
+    let (w, h) = rgb_img.dimensions();
     Ok(RawCaptureFrame {
         width: w,
         height: h,
-        rgba: img.into_raw(),
+        rgb: rgb_img.into_raw(),
     })
 }
 

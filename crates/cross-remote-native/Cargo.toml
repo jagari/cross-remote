@@ -10,6 +10,7 @@ serde.workspace = true
 tracing.workspace = true
 arboard.workspace = true
 image.workspace = true
+jpeg-encoder.workspace = true
 sha2.workspace = true
 
 [target.'cfg(target_os = "windows")'.dependencies]

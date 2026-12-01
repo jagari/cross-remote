@@ -73,6 +73,8 @@ pub struct AppConfig {
     pub launch_at_login: bool,
     #[serde(default = "default_true")]
     pub global_shortcuts_enabled: bool,
+    #[serde(default)]
+    pub onboarding_completed: bool,
     pub clipboard_sync_enabled: bool,
     pub download_dir: String,
     pub smart_keymap: SmartKeyMapConfig,
@@ -127,6 +129,7 @@ impl AppConfig {
             show_tray_icon: true,
             launch_at_login: false,
             global_shortcuts_enabled: true,
+            onboarding_completed: false,
             clipboard_sync_enabled: true,
             download_dir,
             smart_keymap: SmartKeyMapConfig::default(),

@@ -5,6 +5,7 @@ import { api, isTauriRuntime } from "./api";
 import { DeviceList } from "./components/DeviceList";
 import { DiagnosticsPanel } from "./components/DiagnosticsPanel";
 import { DisplayLayoutEditor } from "./components/DisplayLayoutEditor";
+import { OnboardingModal } from "./components/OnboardingModal";
 import { PairingModal } from "./components/PairingModal";
 import { RemoteDesktopView } from "./components/RemoteDesktopView";
 import { Sidebar } from "./components/Sidebar";
@@ -78,6 +79,7 @@ const FALLBACK_STATUS: LocalStatus = {
     show_tray_icon: true,
     launch_at_login: false,
     global_shortcuts_enabled: true,
+    onboarding_completed: true,
     clipboard_sync_enabled: true,
     download_dir: "~/Downloads/CrossRemote",
     smart_keymap: { swap_cmd_ctrl_across_os: true },
@@ -134,11 +136,12 @@ export function App() {
   const [inboundPairing, setInboundPairing] = useState<PairingPrompt | null>(null);
   const [outboundPin, setOutboundPin] = useState<OutboundPinEvent | null>(null);
 
-  const [appVersion, setAppVersion] = useState("0.4.0");
+  const [appVersion, setAppVersion] = useState("0.5.0");
   const [updateInfo, setUpdateInfo] = useState<UpdateInfo | null>(null);
   const [updateBannerDismissed, setUpdateBannerDismissed] = useState(false);
   const [updateProgress, setUpdateProgress] = useState<UpdateProgress | null>(null);
   const [checkingUpdate, setCheckingUpdate] = useState(false);
+  const [showOnboarding, setShowOnboarding] = useState(false);
 
   const [isDraggingFiles, setIsDraggingFiles] = useState(false);
   const [toasts, setToasts] = useState<ActiveToast[]>([]);
@@ -168,7 +171,12 @@ export function App() {
 
     api
       .getStatus()
-      .then((st) => setStatus(st))
+      .then((st) => {
+        setStatus(st);
+        if (!st.config.onboarding_completed) {
+          setShowOnboarding(true);
+        }
+      })
       .catch(showError);
 
     api
@@ -632,10 +640,27 @@ export function App() {
               onOpenPermissionSettings={handleOpenPermissionSettings}
               onCheckForUpdates={handleCheckForUpdates}
               onInstallUpdate={handleInstallUpdate}
+              onReplayOnboarding={() => setShowOnboarding(true)}
             />
           )}
         </div>
       </main>
+
+      <OnboardingModal
+        open={showOnboarding}
+        permissions={status.permissions}
+        t={t}
+        lang={lang}
+        onChangeLanguage={handleQuickToggleLanguage}
+        onOpenPermissionSettings={handleOpenPermissionSettings}
+        onRefreshPermissions={handleRefreshPermissions}
+        onComplete={async () => {
+          setShowOnboarding(false);
+          if (!status.config.onboarding_completed) {
+            await handleUpdateConfig({ ...status.config, onboarding_completed: true });
+          }
+        }}
+      />
 
       {/* Drag & Drop File Transfer Overlay */}
       {isDraggingFiles && (

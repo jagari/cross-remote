@@ -9,8 +9,9 @@ use tracing::{debug, warn};
 use windows::Win32::Foundation::{BOOL, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
     BitBlt, CreateCompatibleBitmap, CreateCompatibleDC, DeleteDC, DeleteObject,
-    EnumDisplayMonitors, GetDC, GetDIBits, GetMonitorInfoW, ReleaseDC, SelectObject, BITMAPINFO,
-    BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS, HDC, HMONITOR, MONITORINFOEXW, SRCCOPY,
+    EnumDisplayMonitors, GetDC, GetDIBits, GetMonitorInfoW, ReleaseDC, SelectObject,
+    SetStretchBltMode, StretchBlt, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, COLORONCOLOR,
+    DIB_RGB_COLORS, HDC, HMONITOR, MONITORINFOEXW, SRCCOPY,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetAsyncKeyState, SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE, KEYBDINPUT,
@@ -148,15 +149,27 @@ pub fn exit_cursor_grab() {
     // Cursor remains safely associated via LRESULT(1) suppression; nothing to unhide.
 }
 
-pub fn capture_display(display_index: u32) -> Result<RawCaptureFrame> {
+/// High-speed Windows screen capture using GDI hardware-accelerated `StretchBlt`
+/// when downscaling to `max_width` (cuts pixel transfer bandwidth by 4x-9x on QHD/4K)
+/// and direct single-pass BGRA -> RGB24 extraction.
+pub fn capture_display(display_index: u32, max_width: u32) -> Result<RawCaptureFrame> {
     let displays = list_displays();
     let target = displays
         .get(display_index as usize)
         .or_else(|| displays.first())
         .context("no displays available")?;
 
-    let w = target.width as i32;
-    let h = target.height as i32;
+    let src_w = target.width as i32;
+    let src_h = target.height as i32;
+    let (out_w, out_h) = if max_width > 0 && target.width > max_width {
+        let w = max_width as i32;
+        let h = ((target.height as f64) * (max_width as f64 / target.width as f64))
+            .round()
+            .max(1.0) as i32;
+        (w, h)
+    } else {
+        (src_w, src_h)
+    };
 
     unsafe {
         let screen_dc = GetDC(HWND::default());
@@ -168,7 +181,7 @@ pub fn capture_display(display_index: u32) -> Result<RawCaptureFrame> {
             ReleaseDC(HWND::default(), screen_dc);
             bail!("CreateCompatibleDC failed");
         }
-        let bmp = CreateCompatibleBitmap(screen_dc, w, h);
+        let bmp = CreateCompatibleBitmap(screen_dc, out_w, out_h);
         if bmp.is_invalid() {
             let _ = DeleteDC(mem_dc);
             ReleaseDC(HWND::default(), screen_dc);
@@ -176,13 +189,21 @@ pub fn capture_display(display_index: u32) -> Result<RawCaptureFrame> {
         }
 
         let old_obj = SelectObject(mem_dc, bmp);
-        let blt_ok = BitBlt(mem_dc, 0, 0, w, h, screen_dc, target.x, target.y, SRCCOPY).is_ok();
+        let blt_ok = if out_w == src_w && out_h == src_h {
+            BitBlt(mem_dc, 0, 0, out_w, out_h, screen_dc, target.x, target.y, SRCCOPY).is_ok()
+        } else {
+            let _ = SetStretchBltMode(mem_dc, COLORONCOLOR);
+            StretchBlt(
+                mem_dc, 0, 0, out_w, out_h, screen_dc, target.x, target.y, src_w, src_h, SRCCOPY,
+            )
+            .as_bool()
+        };
 
         let mut bmi = BITMAPINFO {
             bmiHeader: BITMAPINFOHEADER {
                 biSize: size_of::<BITMAPINFOHEADER>() as u32,
-                biWidth: w,
-                biHeight: -h, // top-down DIB
+                biWidth: out_w,
+                biHeight: -out_h, // top-down DIB
                 biPlanes: 1,
                 biBitCount: 32,
                 biCompression: BI_RGB.0,
@@ -191,14 +212,15 @@ pub fn capture_display(display_index: u32) -> Result<RawCaptureFrame> {
             ..Default::default()
         };
 
-        let mut buf = vec![0u8; (w * h * 4) as usize];
+        let pixel_count = (out_w * out_h) as usize;
+        let mut bgra = vec![0u8; pixel_count * 4];
         let lines = if blt_ok {
             GetDIBits(
                 mem_dc,
                 bmp,
                 0,
-                h as u32,
-                Some(buf.as_mut_ptr() as *mut _),
+                out_h as u32,
+                Some(bgra.as_mut_ptr() as *mut _),
                 &mut bmi,
                 DIB_RGB_COLORS,
             )
@@ -212,19 +234,22 @@ pub fn capture_display(display_index: u32) -> Result<RawCaptureFrame> {
         ReleaseDC(HWND::default(), screen_dc);
 
         if lines == 0 {
-            bail!("GDI BitBlt/GetDIBits capture failed");
+            bail!("GDI BitBlt/StretchBlt capture failed");
         }
 
-        // Convert BGRA -> RGBA in place
-        for px in buf.chunks_exact_mut(4) {
-            px.swap(0, 2);
-            px[3] = 255;
+        // Convert BGRA -> packed RGB24 in a single linear scan
+        let mut rgb = vec![0u8; pixel_count * 3];
+        for (i, px) in bgra.chunks_exact(4).enumerate() {
+            let d = i * 3;
+            rgb[d] = px[2];
+            rgb[d + 1] = px[1];
+            rgb[d + 2] = px[0];
         }
 
         Ok(RawCaptureFrame {
-            width: target.width,
-            height: target.height,
-            rgba: buf,
+            width: out_w as u32,
+            height: out_h as u32,
+            rgb,
         })
     }
 }

@@ -87,6 +87,7 @@ pub fn run() {
             commands::download_and_install_update,
             commands::get_diagnostics,
             commands::hide_main_window,
+            commands::get_latest_remote_frame,
         ])
         .build(tauri::generate_context!())
         .expect("error while building Cross Remote")

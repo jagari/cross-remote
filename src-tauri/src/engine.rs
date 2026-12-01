@@ -1,5 +1,4 @@
 use anyhow::{bail, Context, Result};
-use base64::Engine as _;
 use cross_remote_core::config::{AppConfig, SavedDevice, TrustedPeer};
 use cross_remote_core::discovery::{
     classify_interface, list_local_interfaces, now_ms, DiscoveredEndpoint, DiscoveredPeer,
@@ -88,13 +87,13 @@ pub struct PairingPrompt {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct RemoteFrameEvent {
+pub struct RemoteFrameMeta {
     pub seq: u64,
     pub display_index: u32,
     pub width: u32,
     pub height: u32,
     pub timestamp_ms: u64,
-    pub jpeg_b64: String,
+    pub byte_len: usize,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -207,6 +206,8 @@ pub struct EngineState {
     outgoing_files: Arc<Mutex<HashMap<String, OutgoingFileState>>>,
     remote_capture_stop: Arc<Mutex<Option<oneshot::Sender<()>>>>,
     remote_video_cfg: Arc<RwLock<RemoteVideoConfig>>,
+    /// Zero-Base64 binary JPEG slot read directly by the frontend via `tauri::ipc::Response`.
+    latest_remote_jpeg: Arc<RwLock<Option<Vec<u8>>>>,
     relay_host_stop: Arc<Mutex<Option<oneshot::Sender<()>>>>,
     /// Tracks `(return_edge, entered_display_id, controller_return_display_id, entered_at, virtual_x, virtual_y)` when peer controls us.
     peer_entry_state: Arc<Mutex<Option<(EdgeDirection, Option<u32>, Option<u32>, Instant, f64, f64)>>>,
@@ -279,6 +280,7 @@ impl EngineState {
             outgoing_files: Arc::new(Mutex::new(HashMap::new())),
             remote_capture_stop: Arc::new(Mutex::new(None)),
             remote_video_cfg,
+            latest_remote_jpeg: Arc::new(RwLock::new(None)),
             relay_host_stop: Arc::new(Mutex::new(None)),
             peer_entry_state: Arc::new(Mutex::new(None)),
             outgoing_pressed_keys: Arc::new(Mutex::new(HashSet::new())),
@@ -1779,16 +1781,16 @@ impl EngineState {
                 self.stop_screen_streaming_loop().await;
             }
             Message::ScreenFrame(frame) => {
-                let jpeg_b64 = base64::engine::general_purpose::STANDARD.encode(&frame.data);
-                let ev = RemoteFrameEvent {
+                let meta = RemoteFrameMeta {
                     seq: frame.seq,
                     display_index: frame.display_index,
                     width: frame.width,
                     height: frame.height,
                     timestamp_ms: frame.timestamp_ms,
-                    jpeg_b64,
+                    byte_len: frame.data.len(),
                 };
-                let _ = self.app.emit("remote-frame", ev);
+                *self.latest_remote_jpeg.write().await = Some(frame.data);
+                let _ = self.app.emit("remote-frame-meta", meta);
             }
             Message::FileOffer(offer) => {
                 self.handle_file_offer(offer, reply_tx).await;
@@ -1828,6 +1830,7 @@ impl EngineState {
     }
 
     /// Adaptive low-power screen capture loop:
+    /// - Captures pre-scaled RGB24 + SIMD JPEG encodes in a single blocking pass (zero intermediate RGBA/resize copy).
     /// - Pushes into the single-slot drop-oldest video buffer so input never lags.
     /// - Automatically shifts down to 5 FPS after 2.5s of static screen to save CPU & battery,
     ///   instantly snapping back to full target FPS on any motion.
@@ -1838,7 +1841,7 @@ impl EngineState {
 
         let engine = self.clone();
         tauri::async_runtime::spawn(async move {
-            let mut encoder = AdaptiveFrameEncoder::new();
+            let encoder = Arc::new(std::sync::Mutex::new(AdaptiveFrameEncoder::new()));
             let mut first = true;
             let mut last_motion_at = Instant::now();
 
@@ -1848,33 +1851,41 @@ impl EngineState {
                 }
                 let cfg = engine.remote_video_cfg.read().await.clone();
                 let target_fps = cfg.target_fps.clamp(5, 60) as u64;
-                let effective_fps = if cfg.adaptive && last_motion_at.elapsed() > Duration::from_millis(2500) {
-                    5u64.min(target_fps)
-                } else {
-                    target_fps
-                };
+                let effective_fps =
+                    if cfg.adaptive && last_motion_at.elapsed() > Duration::from_millis(2500) {
+                        5u64.min(target_fps)
+                    } else {
+                        target_fps
+                    };
                 let frame_budget = Duration::from_millis(1000 / effective_fps);
                 let started = Instant::now();
 
-                let disp_idx = cfg.display_index;
-                let capture_res = tokio::task::spawn_blocking(move || capture_display(disp_idx)).await;
+                let enc_ref = encoder.clone();
+                let force_key = first;
+                let cfg_clone = cfg.clone();
+                let encoded_res = tokio::task::spawn_blocking(move || {
+                    let raw = capture_display(cfg_clone.display_index, cfg_clone.max_width)?;
+                    let mut enc = enc_ref
+                        .lock()
+                        .map_err(|_| anyhow::anyhow!("encoder mutex poisoned"))?;
+                    enc.encode_if_changed(raw, &cfg_clone, force_key)
+                })
+                .await;
 
-                if let Ok(Ok(raw)) = capture_res {
-                    match encoder.encode_if_changed(raw, &cfg, first) {
-                        Ok(Some(frame)) => {
-                            first = false;
-                            last_motion_at = Instant::now();
-                            if !engine.enqueue_video_frame(frame).await {
-                                break;
-                            }
-                        }
-                        Ok(None) => {}
-                        Err(err) => {
-                            warn!("Frame encode error: {}", err);
+                match encoded_res {
+                    Ok(Ok(Some(frame))) => {
+                        first = false;
+                        last_motion_at = Instant::now();
+                        if !engine.enqueue_video_frame(frame).await {
+                            break;
                         }
                     }
-                } else {
-                    tokio::time::sleep(Duration::from_millis(250)).await;
+                    Ok(Ok(None)) => {}
+                    Ok(Err(err)) => {
+                        debug!("Capture/encode skipped: {}", err);
+                        tokio::time::sleep(Duration::from_millis(120)).await;
+                    }
+                    Err(_) => break,
                 }
 
                 let elapsed = started.elapsed();
@@ -1884,6 +1895,14 @@ impl EngineState {
             }
             debug!("Screen capture streaming loop stopped");
         });
+    }
+
+    pub async fn take_latest_remote_jpeg(&self) -> Vec<u8> {
+        self.latest_remote_jpeg
+            .read()
+            .await
+            .clone()
+            .unwrap_or_default()
     }
 
     async fn enqueue_video_frame(&self, frame: ScreenFrame) -> bool {

@@ -7,21 +7,22 @@ on:
 
 jobs:
   build:
-    permissions:
-      contents: write
     strategy:
       fail-fast: false
       matrix:
         include:
           - platform: windows-latest
             args: ""
-            label: windows-x64
+            label: Windows-x64
+            target: x86_64-pc-windows-msvc
           - platform: macos-latest
             args: "--target aarch64-apple-darwin"
-            label: macos-arm64
+            label: macOS-AppleSilicon
+            target: aarch64-apple-darwin
           - platform: macos-latest
             args: "--target x86_64-apple-darwin"
-            label: macos-x64
+            label: macOS-Intel
+            target: x86_64-apple-darwin
 
     runs-on: ${{ matrix.platform }}
     steps:
@@ -37,7 +38,7 @@ jobs:
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
         with:
-          targets: ${{ matrix.label == 'macos-arm64' && 'aarch64-apple-darwin' || matrix.label == 'macos-x64' && 'x86_64-apple-darwin' || 'x86_64-pc-windows-msvc' }}
+          targets: ${{ matrix.target }}
 
       - name: Rust cache
         uses: swatinem/rust-cache@v2
@@ -48,23 +49,44 @@ jobs:
       - name: Run Rust unit & integration tests
         run: cargo test --workspace
 
-      - name: Build Tauri App & Publish Release Assets
-        uses: tauri-apps/tauri-action@v0
-        env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        with:
-          tagName: v__VERSION__
-          releaseName: "Cross Remote v__VERSION__"
-          releaseBody: |
-            ## Cross Remote v__VERSION__
-            macOS ↔ Windows seamless mouse/keyboard sharing & low-latency encrypted remote desktop.
+      - name: Build Tauri Desktop App
+        run: npx tauri build ${{ matrix.args }}
 
-            ### Downloads
-            - **Windows (64-bit):** Download the `.exe` (NSIS installer) or `.msi` installer below.
-            - **macOS (Apple Silicon / Intel):** Download the `.dmg` installer below.
-          releaseDraft: false
-          prerelease: false
-          args: ${{ matrix.args }}
+      - name: Stage OS-labeled release assets (Windows)
+        if: matrix.platform == 'windows-latest'
+        shell: pwsh
+        run: |
+          $ver = (Get-Content package.json | ConvertFrom-Json).version
+          New-Item -ItemType Directory -Force -Path release-assets | Out-Null
+          $nsis = Get-ChildItem "target/release/bundle/nsis/*-setup.exe" | Select-Object -First 1
+          if ($nsis) { Copy-Item $nsis.FullName "release-assets/Cross.Remote_${ver}_Windows-x64-setup.exe" }
+          $msi = Get-ChildItem "target/release/bundle/msi/*.msi" | Select-Object -First 1
+          if ($msi) { Copy-Item $msi.FullName "release-assets/Cross.Remote_${ver}_Windows-x64.msi" }
+          Get-ChildItem release-assets
+
+      - name: Stage OS-labeled release assets (macOS)
+        if: matrix.platform == 'macos-latest'
+        shell: bash
+        run: |
+          VER=$(node -p "require('./package.json').version")
+          LABEL="${{ matrix.label }}"
+          TARGET="${{ matrix.target }}"
+          mkdir -p release-assets
+          DMG=$(ls target/${TARGET}/release/bundle/dmg/*.dmg | head -n 1)
+          if [ -n "$DMG" ]; then
+            cp "$DMG" "release-assets/Cross.Remote_${VER}_${LABEL}.dmg"
+          fi
+          APP_DIR="target/${TARGET}/release/bundle/macos"
+          if [ -d "${APP_DIR}/Cross Remote.app" ]; then
+            tar -czf "release-assets/Cross.Remote_${VER}_${LABEL}.app.tar.gz" -C "${APP_DIR}" "Cross Remote.app"
+          fi
+          ls -lh release-assets
+
+      - name: Upload OS-labeled release assets
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-assets-${{ matrix.label }}
+          path: release-assets/*
 
       - name: Build Relay Server binary
         run: cargo build --release -p cross-remote-relay
@@ -77,3 +99,38 @@ jobs:
             target/release/cross-remote-relay
             target/release/cross-remote-relay.exe
           if-no-files-found: ignore
+
+  publish-release:
+    needs: build
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Download all OS-labeled assets
+        uses: actions/download-artifact@v4
+        with:
+          pattern: release-assets-*
+          path: all-assets
+          merge-multiple: true
+
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          TAG="${GITHUB_REF_NAME}"
+          ls -lh all-assets
+          gh release create "$TAG" all-assets/* \
+            --title "Cross Remote ${TAG}" \
+            --notes "## Cross Remote ${TAG}
+
+          macOS ↔ Windows seamless mouse/keyboard sharing & low-latency encrypted remote desktop.
+
+          ### Downloads
+          - **Windows (64-bit):** \`Cross.Remote_*_Windows-x64-setup.exe\` (recommended) or \`Cross.Remote_*_Windows-x64.msi\`
+          - **macOS (Apple Silicon / M1–M4):** \`Cross.Remote_*_macOS-AppleSilicon.dmg\`
+          - **macOS (Intel):** \`Cross.Remote_*_macOS-Intel.dmg\`" \
+            --latest

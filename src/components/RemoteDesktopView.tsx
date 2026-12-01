@@ -13,7 +13,7 @@ import { api, isTauriRuntime } from "../api";
 import type { Translations } from "../i18n";
 import type {
   MouseButton,
-  RemoteFrameEvent,
+  RemoteFrameMeta,
   RemoteVideoConfig,
   SessionSnapshot,
 } from "../types";
@@ -43,33 +43,80 @@ export const RemoteDesktopView: React.FC<RemoteDesktopViewProps> = ({
   const [hasFrame, setHasFrame] = useState(false);
   const [resolution, setResolution] = useState<{ w: number; h: number } | null>(null);
   const [fps, setFps] = useState(0);
+  const [kbps, setKbps] = useState(0);
   const [captureFocused, setCaptureFocused] = useState(false);
 
   const containerRef = useRef<HTMLDivElement>(null);
-  const imgRef = useRef<HTMLImageElement>(null);
+  const canvasRef = useRef<HTMLCanvasElement>(null);
   const lastMoveAt = useRef(0);
   const frameCountRef = useRef(0);
+  const byteCountRef = useRef(0);
 
   useEffect(() => {
     setCfg(videoConfig);
   }, [videoConfig]);
 
+  // Zero-Base64 binary frame pipeline:
+  // 1) Receives tiny 40-byte `remote-frame-meta` event
+  // 2) Fetches raw JPEG bytes directly as ArrayBuffer via Tauri binary IPC
+  // 3) Decodes off-main-thread with `createImageBitmap` and paints to `<canvas>`
+  // 4) Automatically skips stale frames if a newer one arrived during decode (zero backlog!)
   useEffect(() => {
     if (!isTauriRuntime()) return;
     let unlisten: (() => void) | undefined;
+    let disposed = false;
+    let inFlight = false;
+    let pendingMeta: RemoteFrameMeta | null = null;
+
+    const pump = async (meta: RemoteFrameMeta) => {
+      if (disposed) return;
+      if (inFlight) {
+        pendingMeta = meta;
+        return;
+      }
+      inFlight = true;
+      let current: RemoteFrameMeta | null = meta;
+
+      while (current && !disposed) {
+        const activeMeta = current;
+        pendingMeta = null;
+        try {
+          const buf = await api.getLatestRemoteFrame();
+          if (disposed || !buf || buf.byteLength === 0) break;
+
+          const blob = new Blob([buf], { type: "image/jpeg" });
+          const bitmap = await createImageBitmap(blob);
+          const canvas = canvasRef.current;
+          if (canvas && !disposed) {
+            if (canvas.width !== bitmap.width || canvas.height !== bitmap.height) {
+              canvas.width = bitmap.width;
+              canvas.height = bitmap.height;
+            }
+            const ctx = canvas.getContext("2d", { alpha: false });
+            ctx?.drawImage(bitmap, 0, 0);
+          }
+          bitmap.close();
+
+          frameCountRef.current += 1;
+          byteCountRef.current += buf.byteLength;
+          setHasFrame(true);
+          setResolution((prev) =>
+            prev && prev.w === activeMeta.width && prev.h === activeMeta.height
+              ? prev
+              : { w: activeMeta.width, h: activeMeta.height }
+          );
+        } catch {
+          // ignore transient frame decode error
+        }
+        current = pendingMeta;
+      }
+
+      inFlight = false;
+    };
 
     api
-      .listenEvent<RemoteFrameEvent>("remote-frame", (frame) => {
-        if (imgRef.current) {
-          imgRef.current.src = `data:image/jpeg;base64,${frame.jpeg_b64}`;
-        }
-        frameCountRef.current += 1;
-        setHasFrame(true);
-        setResolution((prev) =>
-          prev && prev.w === frame.width && prev.h === frame.height
-            ? prev
-            : { w: frame.width, h: frame.height }
-        );
+      .listenEvent<RemoteFrameMeta>("remote-frame-meta", (meta) => {
+        pump(meta);
       })
       .then((fn) => {
         unlisten = fn;
@@ -77,10 +124,13 @@ export const RemoteDesktopView: React.FC<RemoteDesktopViewProps> = ({
 
     const timer = window.setInterval(() => {
       setFps(frameCountRef.current);
+      setKbps(Math.round((byteCountRef.current * 8) / 1000));
       frameCountRef.current = 0;
+      byteCountRef.current = 0;
     }, 1000);
 
     return () => {
+      disposed = true;
       unlisten?.();
       window.clearInterval(timer);
     };
@@ -104,10 +154,10 @@ export const RemoteDesktopView: React.FC<RemoteDesktopViewProps> = ({
     }
   };
 
-  const computeNormalizedCoords = (e: React.MouseEvent<HTMLImageElement>) => {
-    const img = imgRef.current;
-    if (!img) return null;
-    const rect = img.getBoundingClientRect();
+  const computeNormalizedCoords = (e: React.MouseEvent<HTMLCanvasElement>) => {
+    const canvas = canvasRef.current;
+    if (!canvas) return null;
+    const rect = canvas.getBoundingClientRect();
     if (rect.width <= 0 || rect.height <= 0) return null;
     const xNorm = Math.min(1, Math.max(0, (e.clientX - rect.left) / rect.width));
     const yNorm = Math.min(1, Math.max(0, (e.clientY - rect.top) / rect.height));
@@ -131,10 +181,10 @@ export const RemoteDesktopView: React.FC<RemoteDesktopViewProps> = ({
     }
   };
 
-  const handleMouseMove = (e: React.MouseEvent<HTMLImageElement>) => {
+  const handleMouseMove = (e: React.MouseEvent<HTMLCanvasElement>) => {
     if (!session.remote_desktop_active) return;
     const now = performance.now();
-    if (now - lastMoveAt.current < 16) return;
+    if (now - lastMoveAt.current < 14) return;
     lastMoveAt.current = now;
     const coords = computeNormalizedCoords(e);
     if (coords) {
@@ -142,7 +192,7 @@ export const RemoteDesktopView: React.FC<RemoteDesktopViewProps> = ({
     }
   };
 
-  const handleMouseDown = (e: React.MouseEvent<HTMLImageElement>) => {
+  const handleMouseDown = (e: React.MouseEvent<HTMLCanvasElement>) => {
     if (!session.remote_desktop_active) return;
     e.preventDefault();
     containerRef.current?.focus();
@@ -154,13 +204,13 @@ export const RemoteDesktopView: React.FC<RemoteDesktopViewProps> = ({
     api.sendRemoteMouseButton(mapMouseButton(e.button), true).catch(() => {});
   };
 
-  const handleMouseUp = (e: React.MouseEvent<HTMLImageElement>) => {
+  const handleMouseUp = (e: React.MouseEvent<HTMLCanvasElement>) => {
     if (!session.remote_desktop_active) return;
     e.preventDefault();
     api.sendRemoteMouseButton(mapMouseButton(e.button), false).catch(() => {});
   };
 
-  const handleWheel = (e: React.WheelEvent<HTMLImageElement>) => {
+  const handleWheel = (e: React.WheelEvent<HTMLCanvasElement>) => {
     if (!session.remote_desktop_active) return;
     e.preventDefault();
     const dx = -e.deltaX / 30;
@@ -213,7 +263,7 @@ export const RemoteDesktopView: React.FC<RemoteDesktopViewProps> = ({
     >
       {/* Top Toolbar */}
       <div className="apple-card px-4 py-2.5 flex flex-wrap items-center justify-between gap-3 shrink-0">
-        <div className="flex items-center gap-3">
+        <div className="flex items-center gap-2.5 flex-wrap">
           {!session.remote_desktop_active ? (
             <button
               onClick={() => onStart(cfg)}
@@ -266,8 +316,8 @@ export const RemoteDesktopView: React.FC<RemoteDesktopViewProps> = ({
             className="text-xs px-2 py-1.5 rounded-lg border border-slate-200 bg-slate-50 text-slate-700"
           >
             <option value={45}>{t.remote.fastQuality}</option>
-            <option value={75}>{t.remote.balancedQuality}</option>
-            <option value={90}>{t.remote.ultraQuality}</option>
+            <option value={70}>{t.remote.balancedQuality}</option>
+            <option value={88}>{t.remote.ultraQuality}</option>
           </select>
 
           <select
@@ -276,6 +326,7 @@ export const RemoteDesktopView: React.FC<RemoteDesktopViewProps> = ({
             className="text-xs px-2 py-1.5 rounded-lg border border-slate-200 bg-slate-50 text-slate-700"
           >
             <option value={1280}>720p (1280px)</option>
+            <option value={1600}>HD+ (1600px)</option>
             <option value={1920}>1080p (1920px)</option>
             <option value={2560}>QHD (2560px)</option>
             <option value={0}>{t.remote.nativeRes}</option>
@@ -340,6 +391,12 @@ export const RemoteDesktopView: React.FC<RemoteDesktopViewProps> = ({
           </span>
           <span className="text-slate-500">|</span>
           <span>{fps} FPS</span>
+          {kbps > 0 && (
+            <>
+              <span className="text-slate-500">|</span>
+              <span>{(kbps / 1000).toFixed(1)} Mbps</span>
+            </>
+          )}
           {session.rtt_ms !== null && (
             <>
               <span className="text-slate-500">|</span>
@@ -377,10 +434,8 @@ export const RemoteDesktopView: React.FC<RemoteDesktopViewProps> = ({
             </button>
           </div>
         ) : (
-          <img
-            ref={imgRef}
-            alt="Remote desktop stream"
-            draggable={false}
+          <canvas
+            ref={canvasRef}
             onContextMenu={(e) => e.preventDefault()}
             onMouseMove={handleMouseMove}
             onMouseDown={handleMouseDown}

@@ -36,6 +36,7 @@ interface SettingsPanelProps {
   onOpenPermissionSettings: (kind: "accessibility" | "screen_recording") => Promise<void>;
   onCheckForUpdates: () => Promise<void>;
   onInstallUpdate: (info: UpdateInfo) => Promise<void>;
+  onReplayOnboarding: () => void;
 }
 
 export const SettingsPanel: React.FC<SettingsPanelProps> = ({
@@ -52,6 +53,7 @@ export const SettingsPanel: React.FC<SettingsPanelProps> = ({
   onOpenPermissionSettings,
   onCheckForUpdates,
   onInstallUpdate,
+  onReplayOnboarding,
 }) => {
   const [deviceName, setDeviceName] = useState(config.device_name);
   const [relayServer, setRelayServer] = useState(config.relay_server_addr);
@@ -93,11 +95,20 @@ export const SettingsPanel: React.FC<SettingsPanelProps> = ({
 
   return (
     <div className="space-y-6 max-w-4xl mx-auto">
-      <div>
-        <h2 className="text-2xl font-semibold tracking-tight text-slate-900">
-          {t.settings.title}
-        </h2>
-        <p className="text-sm text-slate-500 mt-1">{t.settings.subtitle}</p>
+      <div className="flex flex-wrap items-end justify-between gap-3">
+        <div>
+          <h2 className="text-2xl font-semibold tracking-tight text-slate-900">
+            {t.settings.title}
+          </h2>
+          <p className="text-sm text-slate-500 mt-1">{t.settings.subtitle}</p>
+        </div>
+        <button
+          onClick={onReplayOnboarding}
+          className="px-3.5 py-2 rounded-xl border border-slate-200 bg-white hover:bg-slate-50 text-xs font-semibold text-slate-700 flex items-center gap-1.5 transition cursor-pointer"
+        >
+          <Sparkles className="w-3.5 h-3.5 text-blue-600" />
+          {t.settings.replayTutorialBtn}
+        </button>
       </div>
 
       {/* Automatic Software Updates Card */}

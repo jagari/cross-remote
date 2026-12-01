@@ -100,9 +100,9 @@
 
 | 운영체제 | 설치 파일 | 참고 사항 |
 | :--- | :--- | :--- |
-| **Windows (64-bit)** | `Cross.Remote_*_x64-setup.exe` 또는 `.msi` | 최초 실행 시 방화벽 **개인 네트워크 허용** 체크 |
-| **macOS (Apple Silicon)** | `Cross.Remote_*_aarch64.dmg` | 앱 내 **설정 → 시스템 권한**에서 손쉬운 사용 · 화면 기록 허용 |
-| **macOS (Intel)** | `Cross.Remote_*_x64.dmg` | 앱 내 **설정 → 시스템 권한**에서 손쉬운 사용 · 화면 기록 허용 |
+| **Windows (64-bit)** | `Cross.Remote_*_Windows-x64-setup.exe` 또는 `.msi` | 최초 실행 시 방화벽 **개인 네트워크 허용** 체크 |
+| **macOS (Apple Silicon)** | `Cross.Remote_*_macOS-AppleSilicon.dmg` | 앱 내 **설정 → 시스템 권한**에서 손쉬운 사용 · 화면 기록 허용 |
+| **macOS (Intel)** | `Cross.Remote_*_macOS-Intel.dmg` | 앱 내 **설정 → 시스템 권한**에서 손쉬운 사용 · 화면 기록 허용 |
 
 > [!TIP]
 > **USB-C / Thunderbolt 또는 이더넷 케이블 직결:** 별도 설정 없이 케이블만 연결하면 Link-Local(`169.254.x.x`) 경로를 자동 감지하여 Wi-Fi보다 우선 라우팅합니다 (`< 1 ms` 초저지연).

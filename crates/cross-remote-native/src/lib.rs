@@ -27,7 +27,8 @@ pub struct PermissionStatus {
 pub struct RawCaptureFrame {
     pub width: u32,
     pub height: u32,
-    pub rgba: Vec<u8>,
+    /// Packed 24-bit RGB8 pixels (3 bytes/pixel) already scaled to target max_width.
+    pub rgb: Vec<u8>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -71,18 +72,18 @@ pub fn list_displays() -> Vec<DisplayInfo> {
     }
 }
 
-pub fn capture_display(display_index: u32) -> Result<RawCaptureFrame> {
+pub fn capture_display(display_index: u32, max_width: u32) -> Result<RawCaptureFrame> {
     #[cfg(target_os = "macos")]
     {
-        macos::capture_display(display_index)
+        macos::capture_display(display_index, max_width)
     }
     #[cfg(target_os = "windows")]
     {
-        windows::capture_display(display_index)
+        windows::capture_display(display_index, max_width)
     }
     #[cfg(not(any(target_os = "macos", target_os = "windows")))]
     {
-        let _ = display_index;
+        let _ = (display_index, max_width);
         anyhow::bail!("screen capture unsupported on this OS")
     }
 }

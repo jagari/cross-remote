@@ -81,7 +81,9 @@ fn select_platform_asset(assets: &[GhAsset]) -> Option<&GhAsset> {
     {
         assets
             .iter()
-            .find(|a| a.name.ends_with("aarch64.app.tar.gz"))
+            .find(|a| a.name.ends_with("macOS-AppleSilicon.app.tar.gz"))
+            .or_else(|| assets.iter().find(|a| a.name.ends_with("aarch64.app.tar.gz")))
+            .or_else(|| assets.iter().find(|a| a.name.ends_with("macOS-AppleSilicon.dmg")))
             .or_else(|| assets.iter().find(|a| a.name.ends_with("aarch64.dmg")))
             .or_else(|| assets.iter().find(|a| a.name.ends_with(".dmg")))
     }
@@ -89,7 +91,9 @@ fn select_platform_asset(assets: &[GhAsset]) -> Option<&GhAsset> {
     {
         assets
             .iter()
-            .find(|a| a.name.ends_with("x64.app.tar.gz"))
+            .find(|a| a.name.ends_with("macOS-Intel.app.tar.gz"))
+            .or_else(|| assets.iter().find(|a| a.name.ends_with("x64.app.tar.gz")))
+            .or_else(|| assets.iter().find(|a| a.name.ends_with("macOS-Intel.dmg")))
             .or_else(|| assets.iter().find(|a| a.name.ends_with("x64.dmg")))
             .or_else(|| assets.iter().find(|a| a.name.ends_with(".dmg")))
     }
@@ -97,7 +101,9 @@ fn select_platform_asset(assets: &[GhAsset]) -> Option<&GhAsset> {
     {
         assets
             .iter()
-            .find(|a| a.name.ends_with("-setup.exe"))
+            .find(|a| a.name.ends_with("Windows-x64-setup.exe"))
+            .or_else(|| assets.iter().find(|a| a.name.ends_with("-setup.exe")))
+            .or_else(|| assets.iter().find(|a| a.name.ends_with("Windows-x64.msi")))
             .or_else(|| assets.iter().find(|a| a.name.ends_with(".msi")))
     }
     #[cfg(not(any(target_os = "macos", target_os = "windows")))]

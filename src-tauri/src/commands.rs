@@ -350,3 +350,11 @@ pub async fn hide_main_window(app: AppHandle) -> Result<(), String> {
     }
     Ok(())
 }
+
+#[tauri::command]
+pub async fn get_latest_remote_frame(
+    engine: State<'_, Arc<EngineState>>,
+) -> Result<tauri::ipc::Response, String> {
+    let bytes = engine.take_latest_remote_jpeg().await;
+    Ok(tauri::ipc::Response::new(bytes))
+}

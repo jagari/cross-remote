@@ -151,6 +151,7 @@ export interface AppConfig {
   show_tray_icon: boolean;
   launch_at_login: boolean;
   global_shortcuts_enabled: boolean;
+  onboarding_completed: boolean;
   clipboard_sync_enabled: boolean;
   download_dir: string;
   smart_keymap: SmartKeyMapConfig;
@@ -191,13 +192,13 @@ export interface OutboundPinEvent {
   sas_pin: string;
 }
 
-export interface RemoteFrameEvent {
+export interface RemoteFrameMeta {
   seq: number;
   display_index: number;
   width: number;
   height: number;
   timestamp_ms: number;
-  jpeg_b64: string;
+  byte_len: number;
 }
 
 export interface ClipboardHistoryItem {
