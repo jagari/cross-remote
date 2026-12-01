@@ -147,6 +147,10 @@ export interface AppConfig {
   prefer_wired: boolean;
   auto_reconnect: boolean;
   auto_check_updates: boolean;
+  minimize_to_tray_on_close: boolean;
+  show_tray_icon: boolean;
+  launch_at_login: boolean;
+  global_shortcuts_enabled: boolean;
   clipboard_sync_enabled: boolean;
   download_dir: string;
   smart_keymap: SmartKeyMapConfig;
@@ -226,4 +230,43 @@ export interface LocalStatus {
   transfers: TransferItem[];
 }
 
-export type NavTab = "devices" | "layout" | "remote" | "transfers" | "settings";
+export interface ToastNotice {
+  kind: "info" | "success" | "warning";
+  code: string;
+  detail: string | null;
+}
+
+export interface DiagnosticLogEntry {
+  timestamp_ms: number;
+  level: string;
+  message: string;
+}
+
+export interface DiagnosticsReport {
+  app_version: string;
+  os: OsType;
+  uptime_secs: number;
+  tcp_listener_ok: boolean;
+  control_port: number;
+  discovery_port: number;
+  connected: boolean;
+  transport_label: string;
+  rtt_ms: number | null;
+  input_events_sent: number;
+  input_events_received: number;
+  frames_sent: number;
+  frames_dropped: number;
+  reconnect_count: number;
+  wired_upgrade_count: number;
+  permissions: PermissionStatus;
+  interfaces: LocalInterfaceInfo[];
+  recent_logs: DiagnosticLogEntry[];
+}
+
+export type NavTab =
+  | "devices"
+  | "layout"
+  | "remote"
+  | "transfers"
+  | "diagnostics"
+  | "settings";

@@ -3,9 +3,9 @@ use cross_remote_core::keymap::dom_code_to_logical;
 use cross_remote_core::protocol::{EdgeDirection, InputEvent, LogicalKey, MouseButton, RemoteVideoConfig};
 use cross_remote_native::{check_permissions, open_permission_settings, PermissionStatus};
 use std::sync::Arc;
-use tauri::{AppHandle, State};
+use tauri::{AppHandle, Manager, State};
 
-use crate::engine::{EngineState, LocalStatus, SessionSnapshot, TransferItem};
+use crate::engine::{DiagnosticsReport, EngineState, LocalStatus, SessionSnapshot, TransferItem};
 use crate::updater::{self, UpdateInfo};
 
 #[tauri::command]
@@ -334,4 +334,19 @@ pub async fn download_and_install_update(
     updater::download_and_install_update(app, info)
         .await
         .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub async fn get_diagnostics(
+    engine: State<'_, Arc<EngineState>>,
+) -> Result<DiagnosticsReport, String> {
+    Ok(engine.get_diagnostics().await)
+}
+
+#[tauri::command]
+pub async fn hide_main_window(app: AppHandle) -> Result<(), String> {
+    if let Some(w) = app.get_webview_window("main") {
+        let _ = w.hide();
+    }
+    Ok(())
 }

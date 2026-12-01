@@ -18,6 +18,7 @@ export interface Translations {
     layout: string;
     remote: string;
     transfers: string;
+    diagnostics: string;
     settings: string;
     permissionsNeeded: string;
     permissionsNeededDesc: string;
@@ -196,6 +197,50 @@ export interface Translations {
     stageVerifying: string;
     stageInstalling: string;
     stageRestarting: string;
+    startupTrayTitle: string;
+    minimizeToTrayTitle: string;
+    minimizeToTrayDesc: string;
+    showTrayIconTitle: string;
+    showTrayIconDesc: string;
+    launchAtLoginTitle: string;
+    launchAtLoginDesc: string;
+    globalShortcutsTitle: string;
+    globalShortcutsDesc: string;
+  };
+  diagnostics: {
+    title: string;
+    subtitle: string;
+    refresh: string;
+    copyReport: string;
+    copied: string;
+    uptime: string;
+    tcpListener: string;
+    healthy: string;
+    portError: string;
+    inputsSentRecv: string;
+    videoSentDropped: string;
+    autoRecovery: string;
+    wiredUpgrades: string;
+    recentLogs: string;
+    noLogs: string;
+    networkInterfaces: string;
+  };
+  dragDrop: {
+    title: string;
+    subtitleConnected: (name: string) => string;
+    subtitleDisconnected: string;
+  };
+  toasts: {
+    wired_upgraded: (d?: string | null) => string;
+    reconnected: (d?: string | null) => string;
+    connection_lost: string;
+    cursor_reclaimed: string;
+    cursor_local: string;
+    cursor_remote: (d?: string | null) => string;
+    screen_locked: string;
+    screen_unlocked: string;
+    file_received: (d?: string | null) => string;
+    file_dropped: (n: number) => string;
   };
   pairing: {
     pairNewTitle: string;
@@ -218,6 +263,7 @@ export const DICT: Record<ResolvedLang, Translations> = {
       layout: "디스플레이 배치",
       remote: "원격 데스크톱",
       transfers: "클립보드 및 파일",
+      diagnostics: "헬스 및 진단",
       settings: "설정",
       permissionsNeeded: "macOS 권한 필요",
       permissionsNeededDesc: "손쉬운 사용 및 화면 기록 권한을 허용해 주세요.",
@@ -410,6 +456,50 @@ export const DICT: Record<ResolvedLang, Translations> = {
       stageVerifying: "SHA-256 무결성 검증 중…",
       stageInstalling: "업데이트 설치 중…",
       stageRestarting: "앱을 재시작하는 중…",
+      startupTrayTitle: "트레이 상주 · 자동 실행 · 단축키",
+      minimizeToTrayTitle: "창 닫기(X) 시 메뉴바/트레이로 숨기기",
+      minimizeToTrayDesc: "창을 닫아도 백그라운드에서 연결을 유지합니다.",
+      showTrayIconTitle: "메뉴바 / 시스템 트레이 아이콘 표시",
+      showTrayIconDesc: "끄면 메뉴바 아이콘을 숨깁니다. (숨김 상태에서는 창 닫기 시 앱이 종료됩니다)",
+      launchAtLoginTitle: "OS 로그인 시 자동 실행 (백그라운드 시작)",
+      launchAtLoginDesc: "부팅 후 창을 띄우지 않고 트레이에서 조용히 시작합니다.",
+      globalShortcutsTitle: "글로벌 단축키 활성화",
+      globalShortcutsDesc: "⌘+⌥+S / Ctrl+Alt+S(커서 전환), ⌘+⌥+L / Ctrl+Alt+L(화면 잠금) 사용",
+    },
+    diagnostics: {
+      title: "헬스 및 진단",
+      subtitle: "실시간 연결 상태, 프레임 백프레셔, 포트/권한 상태 및 최근 이벤트 로그를 확인합니다.",
+      refresh: "새로고침",
+      copyReport: "진단 리포트 복사",
+      copied: "복사됨!",
+      uptime: "가동 시간",
+      tcpListener: "제어 리스너 포트",
+      healthy: "정상 작동",
+      portError: "바인딩 오류",
+      inputsSentRecv: "입력 이벤트 (송신 / 수신)",
+      videoSentDropped: "비디오 프레임 (전송 / 드롭)",
+      autoRecovery: "자동 재연결 횟수",
+      wiredUpgrades: "유선 자동 승격",
+      recentLogs: "최근 엔진 로그",
+      noLogs: "아직 기록된 이벤트 로그가 없습니다.",
+      networkInterfaces: "감지된 네트워크 인터페이스",
+    },
+    dragDrop: {
+      title: "여기에 파일을 놓아 바로 전송",
+      subtitleConnected: (name) => `${name}으로 암호화 고속 전송을 시작합니다`,
+      subtitleDisconnected: "먼저 기기를 연결한 뒤 파일을 드롭해 주세요",
+    },
+    toasts: {
+      wired_upgraded: (d) => `${d ?? "상대 기기"}와 유선 연결로 자동 승격되었습니다`,
+      reconnected: (d) => `${d ?? "상대 기기"}에 자동으로 다시 연결되었습니다`,
+      connection_lost: "연결이 끊겨 커서를 복구했습니다. 자동 재연결을 시도합니다…",
+      cursor_reclaimed: "긴급 단축키로 커서 제어권을 이 컴퓨터로 복구했습니다",
+      cursor_local: "커서를 이 컴퓨터로 전환했습니다",
+      cursor_remote: (d) => `커서를 ${d ?? "상대 컴퓨터"}로 전환했습니다`,
+      screen_locked: "현재 화면에 커서를 잠갔습니다",
+      screen_unlocked: "화면 잠금을 해제했습니다",
+      file_received: (d) => `파일 수신 완료: ${d ?? ""}`,
+      file_dropped: (n) => `파일 ${n}개 전송을 시작했습니다`,
     },
     pairing: {
       pairNewTitle: "새 기기 페어링 요청",
@@ -430,6 +520,7 @@ export const DICT: Record<ResolvedLang, Translations> = {
       layout: "Display Layout",
       remote: "Remote Desktop",
       transfers: "Clipboard & Files",
+      diagnostics: "Health & Diagnostics",
       settings: "Settings",
       permissionsNeeded: "macOS Permissions Needed",
       permissionsNeededDesc: "Enable Accessibility & Screen Recording to share input and video.",
@@ -623,6 +714,50 @@ export const DICT: Record<ResolvedLang, Translations> = {
       stageVerifying: "Verifying SHA-256 integrity…",
       stageInstalling: "Installing update…",
       stageRestarting: "Restarting Cross Remote…",
+      startupTrayTitle: "Background Tray, Autostart & Hotkeys",
+      minimizeToTrayTitle: "Hide to Menu Bar / Tray on Window Close",
+      minimizeToTrayDesc: "Keep Cross Remote running seamlessly in the background when you close the window.",
+      showTrayIconTitle: "Show Menu Bar / System Tray Icon",
+      showTrayIconDesc: "Turn off to hide the menu bar icon (closing the window quits the app when hidden).",
+      launchAtLoginTitle: "Launch at Login (Start Minimized)",
+      launchAtLoginDesc: "Automatically start quietly in the background when you sign in.",
+      globalShortcutsTitle: "Enable Global Hotkeys",
+      globalShortcutsDesc: "Use ⌘+⌥+S / Ctrl+Alt+S (switch cursor) and ⌘+⌥+L / Ctrl+Alt+L (lock screen).",
+    },
+    diagnostics: {
+      title: "Health & Diagnostics",
+      subtitle: "Inspect live connection metrics, frame backpressure, ports, permissions, and recent logs.",
+      refresh: "Refresh",
+      copyReport: "Copy Diagnostic Report",
+      copied: "Copied!",
+      uptime: "Uptime",
+      tcpListener: "Control Listener",
+      healthy: "Healthy",
+      portError: "Bind Error",
+      inputsSentRecv: "Input Events (Sent / Recv)",
+      videoSentDropped: "Video Frames (Sent / Dropped)",
+      autoRecovery: "Auto Reconnects",
+      wiredUpgrades: "Wired Auto-Upgrades",
+      recentLogs: "Recent Engine Logs",
+      noLogs: "No diagnostic events recorded yet.",
+      networkInterfaces: "Detected Network Interfaces",
+    },
+    dragDrop: {
+      title: "Drop Files Anywhere to Send",
+      subtitleConnected: (name) => `Instantly transfers via E2EE to ${name}`,
+      subtitleDisconnected: "Connect to a device first to send dropped files",
+    },
+    toasts: {
+      wired_upgraded: (d) => `Auto-upgraded ${d ?? "peer"} to wired connection`,
+      reconnected: (d) => `Automatically reconnected to ${d ?? "peer"}`,
+      connection_lost: "Connection dropped — cursor reclaimed locally. Reconnecting…",
+      cursor_reclaimed: "Cursor reclaimed locally via emergency hotkey",
+      cursor_local: "Switched cursor back to this computer",
+      cursor_remote: (d) => `Switched cursor to ${d ?? "remote computer"}`,
+      screen_locked: "Cursor locked to current screen",
+      screen_unlocked: "Screen lock disabled",
+      file_received: (d) => `File received: ${d ?? ""}`,
+      file_dropped: (n) => `Started sending ${n} file(s)`,
     },
     pairing: {
       pairNewTitle: "Pair New Device",

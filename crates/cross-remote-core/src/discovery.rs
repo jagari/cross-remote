@@ -3,6 +3,7 @@ use serde::{Deserialize, Serialize};
 use socket2::{Domain, Protocol, Socket, Type};
 use std::collections::HashMap;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, SocketAddrV4};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::net::UdpSocket;
@@ -210,23 +211,35 @@ fn create_reusable_udp_socket(port: u16) -> Result<UdpSocket> {
 pub struct DiscoveryService {
     peers: Arc<RwLock<HashMap<String, DiscoveredPeer>>>,
     updates_tx: broadcast::Sender<Vec<DiscoveredPeer>>,
+    low_power_mode: Arc<AtomicBool>,
 }
 
 impl DiscoveryService {
+    pub fn set_low_power_mode(&self, enabled: bool) {
+        self.low_power_mode.store(enabled, Ordering::Relaxed);
+    }
+
     pub fn start(local_profile: Arc<RwLock<DeviceProfile>>, discovery_port: u16) -> Result<Self> {
         let peers = Arc::new(RwLock::new(HashMap::<String, DiscoveredPeer>::new()));
         let (updates_tx, _) = broadcast::channel(32);
+        let low_power_mode = Arc::new(AtomicBool::new(false));
 
         let socket = Arc::new(create_reusable_udp_socket(discovery_port)?);
 
-        // Sender task: broadcasts beacon across EVERY active interface (USB/Thunderbolt/Ethernet/Wi-Fi)
+        // Sender task: broadcasts beacon across EVERY active interface (USB/Thunderbolt/Ethernet/Wi-Fi).
+        // Automatically backs off to 5s interval when connected to save CPU/battery.
         {
             let sock = socket.clone();
             let profile_lock = local_profile.clone();
+            let lp = low_power_mode.clone();
             tokio::spawn(async move {
-                let mut interval = tokio::time::interval(Duration::from_millis(1500));
                 loop {
-                    interval.tick().await;
+                    let wait = if lp.load(Ordering::Relaxed) {
+                        Duration::from_secs(5)
+                    } else {
+                        Duration::from_millis(1800)
+                    };
+                    tokio::time::sleep(wait).await;
                     let ifaces = list_local_interfaces();
                     let profile = profile_lock.read().await.clone();
                     let advertised_addrs: Vec<(String, LinkTransport)> = ifaces
@@ -329,8 +342,8 @@ impl DiscoveryService {
                                 upsert_endpoint(&mut entry.endpoints, adv_ip, beacon.control_port, adv_transport, ts);
                             }
 
-                            // Prune stale endpoints (> 12s)
-                            entry.endpoints.retain(|e| ts.saturating_sub(e.last_seen_ms) < 12_000);
+                            // Prune stale endpoints (> 18s to accommodate low-power 5s beacons)
+                            entry.endpoints.retain(|e| ts.saturating_sub(e.last_seen_ms) < 18_000);
                             entry.sort_endpoints();
 
                             let snapshot: Vec<DiscoveredPeer> = map.values().cloned().collect();
@@ -345,18 +358,18 @@ impl DiscoveryService {
             });
         }
 
-        // Pruner task: removes peers silent for > 12s
+        // Pruner task: removes peers silent for > 18s
         {
             let peers_map = peers.clone();
             let tx = updates_tx.clone();
             tokio::spawn(async move {
-                let mut interval = tokio::time::interval(Duration::from_secs(3));
+                let mut interval = tokio::time::interval(Duration::from_secs(4));
                 loop {
                     interval.tick().await;
                     let ts = now_ms();
                     let mut map = peers_map.write().await;
                     let before = map.len();
-                    map.retain(|_, peer| ts.saturating_sub(peer.last_seen_ms) < 12_000);
+                    map.retain(|_, peer| ts.saturating_sub(peer.last_seen_ms) < 18_000);
                     if map.len() != before {
                         let snapshot: Vec<DiscoveredPeer> = map.values().cloned().collect();
                         let _ = tx.send(snapshot);
@@ -365,7 +378,11 @@ impl DiscoveryService {
             });
         }
 
-        Ok(Self { peers, updates_tx })
+        Ok(Self {
+            peers,
+            updates_tx,
+            low_power_mode,
+        })
     }
 
     pub async fn get_peers(&self) -> Vec<DiscoveredPeer> {

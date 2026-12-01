@@ -1,5 +1,6 @@
 import React from "react";
 import {
+  Activity,
   Cable,
   FolderSync,
   Globe,
@@ -43,6 +44,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
     { id: "layout", label: t.nav.layout, icon: LayoutGrid },
     { id: "remote", label: t.nav.remote, icon: Monitor },
     { id: "transfers", label: t.nav.transfers, icon: FolderSync },
+    { id: "diagnostics", label: t.nav.diagnostics, icon: Activity },
     { id: "settings", label: t.nav.settings, icon: Settings },
   ];
 

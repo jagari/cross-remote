@@ -65,6 +65,14 @@ pub struct AppConfig {
     pub auto_reconnect: bool,
     #[serde(default = "default_true")]
     pub auto_check_updates: bool,
+    #[serde(default = "default_true")]
+    pub minimize_to_tray_on_close: bool,
+    #[serde(default = "default_true")]
+    pub show_tray_icon: bool,
+    #[serde(default)]
+    pub launch_at_login: bool,
+    #[serde(default = "default_true")]
+    pub global_shortcuts_enabled: bool,
     pub clipboard_sync_enabled: bool,
     pub download_dir: String,
     pub smart_keymap: SmartKeyMapConfig,
@@ -115,6 +123,10 @@ impl AppConfig {
             prefer_wired: true,
             auto_reconnect: true,
             auto_check_updates: true,
+            minimize_to_tray_on_close: true,
+            show_tray_icon: true,
+            launch_at_login: false,
+            global_shortcuts_enabled: true,
             clipboard_sync_enabled: true,
             download_dir,
             smart_keymap: SmartKeyMapConfig::default(),

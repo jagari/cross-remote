@@ -324,7 +324,11 @@ export const RemoteDesktopView: React.FC<RemoteDesktopViewProps> = ({
       </div>
 
       {/* Stream Viewport */}
-      <div className="relative flex-1 rounded-2xl bg-[#0B0F19] border border-slate-800 overflow-auto flex items-center justify-center min-h-[420px]">
+      <div
+        className={`relative flex-1 rounded-2xl bg-[#0B0F19] border border-slate-800 ${
+          scaleMode === "fit" ? "overflow-hidden" : "overflow-auto"
+        } flex items-center justify-center min-h-[420px]`}
+      >
         <div className="absolute top-3 left-3 z-20 flex items-center gap-2.5 px-3 py-1.5 rounded-full bg-slate-900/75 backdrop-blur-md border border-white/10 text-[11px] text-slate-200 font-mono-code pointer-events-none">
           <span className="flex items-center gap-1">
             {session.is_wired ? (

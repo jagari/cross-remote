@@ -157,7 +157,7 @@ export const DisplayLayoutEditor: React.FC<DisplayLayoutEditorProps> = ({
 
       {/* Apple-Style Spatial Canvas */}
       <section className="apple-card p-6">
-        <div className="relative rounded-2xl bg-gradient-to-b from-slate-100/90 to-slate-200/50 border border-slate-200/80 h-[370px] flex items-center justify-center overflow-hidden">
+        <div className="relative rounded-2xl bg-gradient-to-b from-slate-100/90 to-slate-200/50 border border-slate-200/80 min-h-[340px] py-6 px-3 flex items-center justify-center overflow-hidden">
           <div
             className="absolute inset-0 opacity-40"
             style={{
@@ -166,7 +166,7 @@ export const DisplayLayoutEditor: React.FC<DisplayLayoutEditorProps> = ({
             }}
           />
 
-          <div className="relative z-10 grid grid-cols-3 grid-rows-3 gap-4 items-center justify-items-center w-[640px]">
+          <div className="relative z-10 grid grid-cols-3 grid-rows-3 gap-3 items-center justify-items-center w-full max-w-[600px]">
             {/* Top Slot */}
             <div className="col-start-2 row-start-1">
               <EdgeSlot
@@ -200,8 +200,8 @@ export const DisplayLayoutEditor: React.FC<DisplayLayoutEditorProps> = ({
             </div>
 
             {/* Center: Local Computer with multi-monitor mini diagram */}
-            <div className="col-start-2 row-start-2">
-              <div className="w-48 min-h-28 rounded-2xl bg-gradient-to-br from-blue-600 to-indigo-600 text-white shadow-lg border-2 border-white flex flex-col items-center justify-center p-3 gap-1.5">
+            <div className="col-start-2 row-start-2 w-full flex justify-center">
+              <div className="w-full max-w-[184px] min-h-24 rounded-2xl bg-gradient-to-br from-blue-600 to-indigo-600 text-white shadow-lg border-2 border-white flex flex-col items-center justify-center p-2.5 gap-1.5">
                 <div className="flex items-center gap-1.5">
                   {profile.os === "macos" ? (
                     <Laptop className="w-4 h-4 text-white/90" />
@@ -545,7 +545,7 @@ const EdgeSlot: React.FC<{
     return (
       <div
         onClick={onSelect}
-        className="w-48 min-h-24 rounded-2xl bg-white border-2 border-blue-500 shadow-md flex flex-col items-center justify-center p-2.5 gap-1 cursor-pointer transition hover:scale-[1.01]"
+        className="w-full max-w-[184px] min-h-24 rounded-2xl bg-white border-2 border-blue-500 shadow-md flex flex-col items-center justify-center p-2.5 gap-1 cursor-pointer transition hover:scale-[1.01]"
       >
         <div className="flex items-center gap-1.5">
           {peerOs === "macos" ? (
@@ -576,7 +576,7 @@ const EdgeSlot: React.FC<{
   return (
     <button
       onClick={onSelect}
-      className="w-40 h-20 rounded-2xl border-2 border-dashed border-slate-300/90 hover:border-blue-400 hover:bg-blue-50/50 text-slate-400 hover:text-blue-600 flex flex-col items-center justify-center text-xs font-medium transition cursor-pointer"
+      className="w-full max-w-[164px] h-20 rounded-2xl border-2 border-dashed border-slate-300/90 hover:border-blue-400 hover:bg-blue-50/50 text-slate-400 hover:text-blue-600 flex flex-col items-center justify-center text-xs font-medium transition cursor-pointer px-2"
     >
       <span>{t.layout.placeHere(dirLabel)}</span>
     </button>

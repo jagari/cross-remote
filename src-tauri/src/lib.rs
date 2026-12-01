@@ -4,7 +4,7 @@ mod tray;
 mod updater;
 
 use engine::EngineState;
-use tauri::Manager;
+use tauri::{Manager, WindowEvent};
 use tracing_subscriber::EnvFilter;
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
@@ -16,19 +16,44 @@ pub fn run() {
         )
         .init();
 
+    let start_minimized = std::env::args().any(|a| a == "--minimized");
+
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_opener::init())
-        .setup(|app| {
+        .setup(move |app| {
             let engine = EngineState::initialize(app.handle().clone())
                 .expect("failed to initialize Cross Remote engine");
-            tray::setup_tray(app, engine.clone())?;
+            let show_tray = tauri::async_runtime::block_on(async {
+                engine.config.read().await.show_tray_icon
+            });
+            tray::setup_tray(app, engine.clone(), show_tray)?;
             app.manage(engine);
+
             if let Some(win) = app.get_webview_window("main") {
-                let _ = win.show();
-                let _ = win.set_focus();
+                if start_minimized && show_tray {
+                    let _ = win.hide();
+                } else {
+                    let _ = win.show();
+                    let _ = win.set_focus();
+                }
             }
             Ok(())
+        })
+        .on_window_event(|window, event| {
+            if let WindowEvent::CloseRequested { api, .. } = event {
+                if let Some(engine) = window.try_state::<std::sync::Arc<EngineState>>() {
+                    let (minimize_on_close, show_tray) = tauri::async_runtime::block_on(async {
+                        let cfg = engine.config.read().await;
+                        (cfg.minimize_to_tray_on_close, cfg.show_tray_icon)
+                    });
+                    // Only hide to tray when tray icon is visible so user is never locked out
+                    if minimize_on_close && show_tray {
+                        api.prevent_close();
+                        let _ = window.hide();
+                    }
+                }
+            }
         })
         .invoke_handler(tauri::generate_handler![
             commands::get_status,
@@ -60,6 +85,8 @@ pub fn run() {
             commands::get_app_version,
             commands::check_for_updates,
             commands::download_and_install_update,
+            commands::get_diagnostics,
+            commands::hide_main_window,
         ])
         .run(tauri::generate_context!())
         .expect("error while running Cross Remote");

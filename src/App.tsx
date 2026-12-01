@@ -1,7 +1,9 @@
-import { useEffect, useState } from "react";
-import { AlertCircle, Download, Sparkles, X } from "lucide-react";
+import { useEffect, useRef, useState } from "react";
+import { getCurrentWebview } from "@tauri-apps/api/webview";
+import { AlertCircle, CheckCircle2, Download, FileUp, Info, Sparkles, X } from "lucide-react";
 import { api, isTauriRuntime } from "./api";
 import { DeviceList } from "./components/DeviceList";
+import { DiagnosticsPanel } from "./components/DiagnosticsPanel";
 import { DisplayLayoutEditor } from "./components/DisplayLayoutEditor";
 import { PairingModal } from "./components/PairingModal";
 import { RemoteDesktopView } from "./components/RemoteDesktopView";
@@ -23,6 +25,7 @@ import type {
   RemoteVideoConfig,
   SavedDevice,
   SessionSnapshot,
+  ToastNotice,
   TransferItem,
   UpdateInfo,
   UpdateProgress,
@@ -71,6 +74,10 @@ const FALLBACK_STATUS: LocalStatus = {
     prefer_wired: true,
     auto_reconnect: true,
     auto_check_updates: true,
+    minimize_to_tray_on_close: true,
+    show_tray_icon: true,
+    launch_at_login: false,
+    global_shortcuts_enabled: true,
     clipboard_sync_enabled: true,
     download_dir: "~/Downloads/CrossRemote",
     smart_keymap: { swap_cmd_ctrl_across_os: true },
@@ -113,6 +120,12 @@ const FALLBACK_STATUS: LocalStatus = {
   transfers: [],
 };
 
+interface ActiveToast {
+  id: number;
+  kind: "info" | "success" | "warning";
+  text: string;
+}
+
 export function App() {
   const [activeTab, setActiveTab] = useState<NavTab>("devices");
   const [status, setStatus] = useState<LocalStatus>(FALLBACK_STATUS);
@@ -121,13 +134,29 @@ export function App() {
   const [inboundPairing, setInboundPairing] = useState<PairingPrompt | null>(null);
   const [outboundPin, setOutboundPin] = useState<OutboundPinEvent | null>(null);
 
-  const [appVersion, setAppVersion] = useState("0.3.0");
+  const [appVersion, setAppVersion] = useState("0.4.0");
   const [updateInfo, setUpdateInfo] = useState<UpdateInfo | null>(null);
   const [updateBannerDismissed, setUpdateBannerDismissed] = useState(false);
   const [updateProgress, setUpdateProgress] = useState<UpdateProgress | null>(null);
   const [checkingUpdate, setCheckingUpdate] = useState(false);
 
+  const [isDraggingFiles, setIsDraggingFiles] = useState(false);
+  const [toasts, setToasts] = useState<ActiveToast[]>([]);
+  const toastSeq = useRef(0);
+
   const { t, lang } = useTranslations(status.config.language);
+  const tRef = useRef(t);
+  tRef.current = t;
+  const connectedRef = useRef(status.session.connected);
+  connectedRef.current = status.session.connected;
+
+  const pushToast = (kind: "info" | "success" | "warning", text: string) => {
+    const id = ++toastSeq.current;
+    setToasts((prev) => [...prev.slice(-2), { id, kind, text }]);
+    window.setTimeout(() => {
+      setToasts((prev) => prev.filter((item) => item.id !== id));
+    }, 3400);
+  };
 
   const showError = (err: unknown) => {
     const msg = typeof err === "string" ? err : err instanceof Error ? err.message : String(err);
@@ -146,6 +175,32 @@ export function App() {
       .getAppVersion()
       .then((v) => setAppVersion(v))
       .catch(() => {});
+
+    const formatToast = (notice: ToastNotice): string => {
+      const tr = tRef.current.toasts;
+      switch (notice.code) {
+        case "wired_upgraded":
+          return tr.wired_upgraded(notice.detail);
+        case "reconnected":
+          return tr.reconnected(notice.detail);
+        case "connection_lost":
+          return tr.connection_lost;
+        case "cursor_reclaimed":
+          return tr.cursor_reclaimed;
+        case "cursor_local":
+          return tr.cursor_local;
+        case "cursor_remote":
+          return tr.cursor_remote(notice.detail);
+        case "screen_locked":
+          return tr.screen_locked;
+        case "screen_unlocked":
+          return tr.screen_unlocked;
+        case "file_received":
+          return tr.file_received(notice.detail);
+        default:
+          return notice.detail ?? notice.code;
+      }
+    };
 
     const unlisteners: Promise<() => void>[] = [
       api.listenEvent<DiscoveredPeer[]>("peers-updated", (peers) => {
@@ -183,13 +238,47 @@ export function App() {
       api.listenEvent<UpdateProgress>("update-progress", (prog) => {
         setUpdateProgress(prog);
       }),
+      api.listenEvent<ToastNotice>("toast-notice", (notice) => {
+        pushToast(notice.kind, formatToast(notice));
+      }),
       api.listenEvent<string>("engine-error", (msg) => {
         setErrorBanner(msg);
       }),
     ];
 
+    // Native window drag-and-drop file transfer anywhere on the app window
+    const dragUnlisten = getCurrentWebview().onDragDropEvent(async (event) => {
+      if (event.payload.type === "over" || event.payload.type === "enter") {
+        setIsDraggingFiles(true);
+      } else if (event.payload.type === "leave") {
+        setIsDraggingFiles(false);
+      } else if (event.payload.type === "drop") {
+        setIsDraggingFiles(false);
+        const paths = event.payload.paths;
+        if (!paths || paths.length === 0) return;
+        if (!connectedRef.current) {
+          pushToast("warning", tRef.current.dragDrop.subtitleDisconnected);
+          return;
+        }
+        let sentCount = 0;
+        for (const p of paths) {
+          try {
+            await api.sendFile(p);
+            sentCount += 1;
+          } catch (err) {
+            showError(err);
+          }
+        }
+        if (sentCount > 0) {
+          pushToast("success", tRef.current.toasts.file_dropped(sentCount));
+          setActiveTab("transfers");
+        }
+      }
+    });
+
     return () => {
       unlisteners.forEach((p) => p.then((fn) => fn()));
+      dragUnlisten.then((fn) => fn());
     };
   }, []);
 
@@ -408,7 +497,7 @@ export function App() {
     updateProgress !== null && updateProgress.stage !== "error";
 
   return (
-    <div className="h-screen w-screen flex overflow-hidden bg-[#F5F5F7]">
+    <div className="relative h-screen w-screen flex overflow-hidden bg-[#F5F5F7]">
       <Sidebar
         activeTab={activeTab}
         onSelectTab={setActiveTab}
@@ -424,18 +513,18 @@ export function App() {
         {/* Global Auto-Update Banner */}
         {updateInfo?.update_available && !updateBannerDismissed && (
           <div className="mx-6 mt-4 px-4 py-2.5 rounded-xl bg-gradient-to-r from-blue-600 to-indigo-600 text-white text-xs flex flex-wrap items-center justify-between gap-3 shrink-0 shadow-sm">
-            <div className="flex items-center gap-2">
+            <div className="flex items-center gap-2 min-w-0">
               <Sparkles className="w-4 h-4 shrink-0 text-amber-200" />
-              <span className="font-semibold">
+              <span className="font-semibold truncate">
                 {t.settings.updatingBanner(updateInfo.latest_version)}
               </span>
               {updateProgress && (
-                <span className="font-mono-code text-blue-100">
+                <span className="font-mono-code text-blue-100 shrink-0">
                   · {updateProgress.percent}% ({updateProgress.message})
                 </span>
               )}
             </div>
-            <div className="flex items-center gap-2">
+            <div className="flex items-center gap-2 shrink-0">
               <button
                 disabled={isInstallingUpdate}
                 onClick={() => handleInstallUpdate(updateInfo)}
@@ -456,20 +545,20 @@ export function App() {
 
         {errorBanner && (
           <div className="mx-6 mt-4 px-4 py-2.5 rounded-xl bg-red-50 border border-red-200 text-red-800 text-xs flex items-center justify-between gap-3 shrink-0">
-            <span className="flex items-center gap-2">
+            <span className="flex items-center gap-2 min-w-0 break-words">
               <AlertCircle className="w-4 h-4 shrink-0" />
-              {errorBanner}
+              <span>{errorBanner}</span>
             </span>
             <button
               onClick={() => setErrorBanner(null)}
-              className="text-red-500 hover:text-red-800 cursor-pointer"
+              className="text-red-500 hover:text-red-800 cursor-pointer shrink-0"
             >
               <X className="w-4 h-4" />
             </button>
           </div>
         )}
 
-        <div className="flex-1 overflow-y-auto p-6">
+        <div className="flex-1 scroll-stable p-6 min-w-0">
           {activeTab === "devices" && (
             <DeviceList
               profile={status.profile}
@@ -526,6 +615,8 @@ export function App() {
             />
           )}
 
+          {activeTab === "diagnostics" && <DiagnosticsPanel t={t} />}
+
           {activeTab === "settings" && (
             <SettingsPanel
               config={status.config}
@@ -545,6 +636,44 @@ export function App() {
           )}
         </div>
       </main>
+
+      {/* Drag & Drop File Transfer Overlay */}
+      {isDraggingFiles && (
+        <div className="fixed inset-0 z-40 bg-blue-600/15 backdrop-blur-sm flex items-center justify-center p-8 pointer-events-none">
+          <div className="rounded-3xl bg-white/95 border-2 border-dashed border-blue-500 shadow-2xl px-12 py-10 text-center space-y-3 max-w-md">
+            <div className="w-14 h-14 rounded-2xl bg-blue-50 text-blue-600 flex items-center justify-center mx-auto">
+              <FileUp className="w-7 h-7" />
+            </div>
+            <h3 className="text-lg font-semibold text-slate-900">{t.dragDrop.title}</h3>
+            <p className="text-xs text-slate-500">
+              {status.session.connected && status.session.peer
+                ? t.dragDrop.subtitleConnected(status.session.peer.name)
+                : t.dragDrop.subtitleDisconnected}
+            </p>
+          </div>
+        </div>
+      )}
+
+      {/* Floating HUD Toasts */}
+      {toasts.length > 0 && (
+        <div className="fixed bottom-5 right-5 z-50 flex flex-col gap-2 pointer-events-none max-w-sm">
+          {toasts.map((toast) => (
+            <div
+              key={toast.id}
+              className="px-4 py-2.5 rounded-xl bg-slate-900/92 backdrop-blur-md text-white text-xs font-medium shadow-lg border border-white/10 flex items-center gap-2.5"
+            >
+              {toast.kind === "success" ? (
+                <CheckCircle2 className="w-4 h-4 text-emerald-400 shrink-0" />
+              ) : toast.kind === "warning" ? (
+                <AlertCircle className="w-4 h-4 text-amber-400 shrink-0" />
+              ) : (
+                <Info className="w-4 h-4 text-sky-400 shrink-0" />
+              )}
+              <span>{toast.text}</span>
+            </div>
+          ))}
+        </div>
+      )}
 
       <PairingModal
         inbound={inboundPairing}

@@ -9,30 +9,34 @@ use cross_remote_core::keymap::translate_key_for_peer;
 use cross_remote_core::layout::{
     compute_entry_coordinates, EdgeSwitchDetector, PeerPlacement, ScreenBounds,
 };
-use cross_remote_core::network::{accept_encrypted, connect_direct_addr, connect_smart, EstablishedConnection};
+use cross_remote_core::network::{
+    accept_encrypted, connect_direct_addr, connect_smart, EstablishedConnection,
+};
 use cross_remote_core::protocol::{
     ClipboardPayload, DeviceProfile, EdgeDirection, FileChunk, FileTransferOffer, InputEvent,
-    LinkTransport, Message, OsType, RemoteVideoConfig, PROTOCOL_VERSION,
+    LinkTransport, LogicalKey, Message, MouseButton, OsType, RemoteVideoConfig, ScreenFrame,
+    PROTOCOL_VERSION,
 };
 use cross_remote_core::relay::connect_via_relay;
 use cross_remote_native::clipboard::ClipboardBridge;
 use cross_remote_native::encoder::AdaptiveFrameEncoder;
 use cross_remote_native::{
     capture_display, check_permissions, get_cursor_position, inject_input, list_displays,
-    set_cursor_visible, start_input_hook, warp_cursor, CapturedLocalInput, PermissionStatus,
+    set_cursor_visible, set_launch_at_login, start_input_hook, warp_cursor, CapturedLocalInput,
+    PermissionStatus,
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tauri::{AppHandle, Emitter};
 use tokio::fs::{self, File};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
-use tokio::sync::{mpsc, oneshot, Mutex, RwLock};
+use tokio::sync::{mpsc, oneshot, Mutex, Notify, RwLock};
 use tracing::{debug, error, info, warn};
 use uuid::Uuid;
 
@@ -95,8 +99,8 @@ pub struct RemoteFrameEvent {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ClipboardHistoryItem {
     pub id: String,
-    pub direction: String, // "sent" | "received"
-    pub kind: String,      // "text" | "image"
+    pub direction: String,
+    pub kind: String,
     pub preview: String,
     pub timestamp_ms: u64,
 }
@@ -105,12 +109,48 @@ pub struct ClipboardHistoryItem {
 pub struct TransferItem {
     pub transfer_id: String,
     pub file_name: String,
-    pub direction: String, // "upload" | "download"
+    pub direction: String,
     pub total_bytes: u64,
     pub transferred_bytes: u64,
-    pub status: String, // "pending" | "transferring" | "completed" | "failed"
+    pub status: String,
     pub saved_path: Option<String>,
     pub error: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ToastNotice {
+    pub kind: String, // "info" | "success" | "warning"
+    pub code: String,
+    pub detail: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DiagnosticLogEntry {
+    pub timestamp_ms: u64,
+    pub level: String,
+    pub message: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DiagnosticsReport {
+    pub app_version: String,
+    pub os: OsType,
+    pub uptime_secs: u64,
+    pub tcp_listener_ok: bool,
+    pub control_port: u16,
+    pub discovery_port: u16,
+    pub connected: bool,
+    pub transport_label: String,
+    pub rtt_ms: Option<u32>,
+    pub input_events_sent: u64,
+    pub input_events_received: u64,
+    pub frames_sent: u64,
+    pub frames_dropped: u64,
+    pub reconnect_count: u64,
+    pub wired_upgrade_count: u64,
+    pub permissions: PermissionStatus,
+    pub interfaces: Vec<LocalInterfaceInfo>,
+    pub recent_logs: Vec<DiagnosticLogEntry>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -126,7 +166,11 @@ pub struct LocalStatus {
 }
 
 struct ActiveSessionHandle {
+    /// Priority lane for input, control, ping/pong, clipboard, and files.
     tx: mpsc::Sender<Message>,
+    /// Single-slot drop-oldest buffer for video frames (prevents Head-of-Line input lag!).
+    latest_frame: Arc<Mutex<Option<ScreenFrame>>>,
+    frame_notify: Arc<Notify>,
     shutdown_tx: Option<oneshot::Sender<()>>,
 }
 
@@ -153,6 +197,7 @@ pub struct EngineState {
     active_session: Arc<Mutex<Option<ActiveSessionHandle>>>,
     pending_pairings: Arc<Mutex<HashMap<String, oneshot::Sender<bool>>>>,
     input_grabbed: Arc<AtomicBool>,
+    shortcuts_enabled: Arc<AtomicBool>,
     edge_detector: Arc<Mutex<EdgeSwitchDetector>>,
     clipboard_bridge: Arc<Mutex<ClipboardBridge>>,
     clipboard_history: Arc<RwLock<VecDeque<ClipboardHistoryItem>>>,
@@ -164,6 +209,24 @@ pub struct EngineState {
     relay_host_stop: Arc<Mutex<Option<oneshot::Sender<()>>>>,
     /// Tracks `(return_edge, entered_display_id, controller_return_display_id)` when peer controls us.
     peer_entry_state: Arc<Mutex<Option<(EdgeDirection, Option<u32>, Option<u32>)>>>,
+    /// Stuck-key guard: track keys/buttons currently pressed on either direction.
+    outgoing_pressed_keys: Arc<Mutex<HashSet<LogicalKey>>>,
+    outgoing_pressed_buttons: Arc<Mutex<HashSet<MouseButton>>>,
+    injected_pressed_keys: Arc<Mutex<HashSet<LogicalKey>>>,
+    injected_pressed_buttons: Arc<Mutex<HashSet<MouseButton>>>,
+    /// Last connected peer ID for automatic backoff reconnection on unexpected drops.
+    last_peer_id_for_reconnect: Arc<RwLock<Option<String>>>,
+    intentional_disconnect: Arc<AtomicBool>,
+    /// Diagnostics & telemetry counters.
+    started_at: Instant,
+    tcp_listener_ok: Arc<AtomicBool>,
+    input_events_sent: Arc<AtomicU64>,
+    input_events_received: Arc<AtomicU64>,
+    frames_sent: Arc<AtomicU64>,
+    frames_dropped: Arc<AtomicU64>,
+    reconnect_count: Arc<AtomicU64>,
+    wired_upgrade_count: Arc<AtomicU64>,
+    diagnostic_logs: Arc<RwLock<VecDeque<DiagnosticLogEntry>>>,
 }
 
 impl EngineState {
@@ -194,6 +257,7 @@ impl EngineState {
             config.edge_switch.clone(),
         )));
 
+        let shortcuts_enabled = Arc::new(AtomicBool::new(config.global_shortcuts_enabled));
         let remote_video_cfg = Arc::new(RwLock::new(config.remote_video.clone()));
 
         let engine = Arc::new(Self {
@@ -205,6 +269,7 @@ impl EngineState {
             active_session: Arc::new(Mutex::new(None)),
             pending_pairings: Arc::new(Mutex::new(HashMap::new())),
             input_grabbed: Arc::new(AtomicBool::new(false)),
+            shortcuts_enabled,
             edge_detector,
             clipboard_bridge: Arc::new(Mutex::new(ClipboardBridge::new())),
             clipboard_history: Arc::new(RwLock::new(VecDeque::with_capacity(30))),
@@ -215,6 +280,21 @@ impl EngineState {
             remote_video_cfg,
             relay_host_stop: Arc::new(Mutex::new(None)),
             peer_entry_state: Arc::new(Mutex::new(None)),
+            outgoing_pressed_keys: Arc::new(Mutex::new(HashSet::new())),
+            outgoing_pressed_buttons: Arc::new(Mutex::new(HashSet::new())),
+            injected_pressed_keys: Arc::new(Mutex::new(HashSet::new())),
+            injected_pressed_buttons: Arc::new(Mutex::new(HashSet::new())),
+            last_peer_id_for_reconnect: Arc::new(RwLock::new(None)),
+            intentional_disconnect: Arc::new(AtomicBool::new(false)),
+            started_at: Instant::now(),
+            tcp_listener_ok: Arc::new(AtomicBool::new(false)),
+            input_events_sent: Arc::new(AtomicU64::new(0)),
+            input_events_received: Arc::new(AtomicU64::new(0)),
+            frames_sent: Arc::new(AtomicU64::new(0)),
+            frames_dropped: Arc::new(AtomicU64::new(0)),
+            reconnect_count: Arc::new(AtomicU64::new(0)),
+            wired_upgrade_count: Arc::new(AtomicU64::new(0)),
+            diagnostic_logs: Arc::new(RwLock::new(VecDeque::with_capacity(80))),
         });
 
         engine.spawn_discovery_forwarder();
@@ -225,6 +305,30 @@ impl EngineState {
         engine.spawn_auto_update_checker();
 
         Ok(engine)
+    }
+
+    async fn record_log(&self, level: &str, message: impl Into<String>) {
+        let msg = message.into();
+        let mut q = self.diagnostic_logs.write().await;
+        q.push_front(DiagnosticLogEntry {
+            timestamp_ms: now_ms(),
+            level: level.into(),
+            message: msg,
+        });
+        while q.len() > 60 {
+            q.pop_back();
+        }
+    }
+
+    fn emit_toast(&self, kind: &str, code: &str, detail: Option<String>) {
+        let _ = self.app.emit(
+            "toast-notice",
+            ToastNotice {
+                kind: kind.into(),
+                code: code.into(),
+                detail,
+            },
+        );
     }
 
     fn emit_session(&self, snap: &SessionSnapshot) {
@@ -254,17 +358,85 @@ impl EngineState {
         let _ = self.app.emit("clipboard-updated", list);
     }
 
+    /// Release all tracked pressed keys & mouse buttons on the remote peer to prevent stuck keys.
+    async fn flush_outgoing_inputs(&self) {
+        let keys: Vec<LogicalKey> = self.outgoing_pressed_keys.lock().await.drain().collect();
+        let btns: Vec<MouseButton> = self.outgoing_pressed_buttons.lock().await.drain().collect();
+        for key in keys {
+            self.send_to_peer(Message::Input(InputEvent::Key {
+                key,
+                pressed: false,
+            }))
+            .await;
+        }
+        for button in btns {
+            self.send_to_peer(Message::Input(InputEvent::MouseButton {
+                button,
+                pressed: false,
+            }))
+            .await;
+        }
+    }
+
+    /// Release all tracked injected keys & mouse buttons on our local OS.
+    async fn flush_injected_inputs(&self) {
+        let displays = self.local_profile.read().await.displays.clone();
+        let keys: Vec<LogicalKey> = self.injected_pressed_keys.lock().await.drain().collect();
+        let btns: Vec<MouseButton> = self.injected_pressed_buttons.lock().await.drain().collect();
+        for key in keys {
+            let _ = inject_input(InputEvent::Key { key, pressed: false }, &displays);
+        }
+        for button in btns {
+            let _ = inject_input(
+                InputEvent::MouseButton {
+                    button,
+                    pressed: false,
+                },
+                &displays,
+            );
+        }
+    }
+
     fn spawn_discovery_forwarder(self: &Arc<Self>) {
         let engine = self.clone();
         let mut rx = self.discovery.subscribe();
         tauri::async_runtime::spawn(async move {
             let mut last_auto_attempt = Instant::now() - Duration::from_secs(30);
+            let mut last_wired_upgrade = Instant::now() - Duration::from_secs(30);
+
             while let Ok(peers) = rx.recv().await {
                 let _ = engine.app.emit("peers-updated", &peers);
 
-                // Zero-click auto-reconnect for previously trusted devices
-                let connected = engine.session_snapshot.read().await.connected;
-                if !connected && last_auto_attempt.elapsed() >= Duration::from_secs(10) {
+                let snap = engine.session_snapshot.read().await.clone();
+
+                // 1) Automatic Wired Hot-Upgrade: if currently on Wi-Fi/wireless and a wired
+                //    USB-C / Ethernet path appears for the same peer, upgrade seamlessly!
+                if snap.connected && !snap.is_wired && last_wired_upgrade.elapsed() >= Duration::from_secs(20) {
+                    let prefer_wired = engine.config.read().await.prefer_wired;
+                    if prefer_wired {
+                        if let Some(active_peer) = &snap.peer {
+                            if let Some(disc) = peers
+                                .iter()
+                                .find(|p| p.device_id == active_peer.device_id && p.best_transport.is_wired())
+                            {
+                                last_wired_upgrade = Instant::now();
+                                let dev_id = disc.device_id.clone();
+                                let dev_name = disc.name.clone();
+                                let eng = engine.clone();
+                                tauri::async_runtime::spawn(async move {
+                                    eng.record_log("info", format!("Wired link detected for {} — auto-upgrading", dev_name)).await;
+                                    if eng.connect_discovered_peer(&dev_id).await.is_ok() {
+                                        eng.wired_upgrade_count.fetch_add(1, Ordering::Relaxed);
+                                        eng.emit_toast("success", "wired_upgraded", Some(dev_name));
+                                    }
+                                });
+                            }
+                        }
+                    }
+                }
+
+                // 2) Zero-click auto-reconnect for trusted devices when disconnected
+                if !snap.connected && last_auto_attempt.elapsed() >= Duration::from_secs(10) {
                     let (auto_reconnect, trusted_ids): (bool, Vec<(String, String)>) = {
                         let cfg = engine.config.read().await;
                         (
@@ -275,7 +447,7 @@ impl EngineState {
                                 .collect(),
                         )
                     };
-                    if auto_reconnect {
+                    if auto_reconnect && !engine.intentional_disconnect.load(Ordering::Relaxed) {
                         if let Some(target) = peers.iter().find(|p| {
                             trusted_ids
                                 .iter()
@@ -286,7 +458,9 @@ impl EngineState {
                             let eng = engine.clone();
                             tauri::async_runtime::spawn(async move {
                                 info!("Auto-reconnecting to trusted peer {}", dev_id);
-                                let _ = eng.connect_discovered_peer(&dev_id).await;
+                                if eng.connect_discovered_peer(&dev_id).await.is_ok() {
+                                    eng.reconnect_count.fetch_add(1, Ordering::Relaxed);
+                                }
                             });
                         }
                     }
@@ -302,11 +476,15 @@ impl EngineState {
             let bind_addr = format!("0.0.0.0:{}", port);
             let listener = match TcpListener::bind(&bind_addr).await {
                 Ok(l) => {
+                    engine.tcp_listener_ok.store(true, Ordering::Relaxed);
                     info!("Cross Remote control listener bound on {}", bind_addr);
+                    engine.record_log("info", format!("Control listener active on {}", bind_addr)).await;
                     l
                 }
                 Err(err) => {
+                    engine.tcp_listener_ok.store(false, Ordering::Relaxed);
                     error!("Failed to bind TCP listener on {}: {}", bind_addr, err);
+                    engine.record_log("error", format!("TCP bind failed on {}: {}", bind_addr, err)).await;
                     return;
                 }
             };
@@ -343,7 +521,11 @@ impl EngineState {
 
     fn spawn_input_hook_loop(self: &Arc<Self>) {
         let (sync_tx, sync_rx) = std::sync::mpsc::sync_channel::<CapturedLocalInput>(512);
-        if let Err(err) = start_input_hook(self.input_grabbed.clone(), sync_tx) {
+        if let Err(err) = start_input_hook(
+            self.input_grabbed.clone(),
+            self.shortcuts_enabled.clone(),
+            sync_tx,
+        ) {
             warn!("Could not start OS input hook: {}", err);
             return;
         }
@@ -380,11 +562,21 @@ impl EngineState {
                         }
                     }
                     CapturedLocalInput::MouseMoveRel { dx, dy } => {
+                        engine.input_events_sent.fetch_add(1, Ordering::Relaxed);
                         engine
                             .send_to_peer(Message::Input(InputEvent::MouseMoveRel { dx, dy }))
                             .await;
                     }
                     CapturedLocalInput::MouseButton { button, pressed } => {
+                        {
+                            let mut set = engine.outgoing_pressed_buttons.lock().await;
+                            if pressed {
+                                set.insert(button);
+                            } else {
+                                set.remove(&button);
+                            }
+                        }
+                        engine.input_events_sent.fetch_add(1, Ordering::Relaxed);
                         engine
                             .send_to_peer(Message::Input(InputEvent::MouseButton {
                                 button,
@@ -393,6 +585,7 @@ impl EngineState {
                             .await;
                     }
                     CapturedLocalInput::MouseScroll { dx, dy, smooth } => {
+                        engine.input_events_sent.fetch_add(1, Ordering::Relaxed);
                         engine
                             .send_to_peer(Message::Input(InputEvent::MouseScroll {
                                 dx,
@@ -403,6 +596,15 @@ impl EngineState {
                     }
                     CapturedLocalInput::Key { key, pressed } => {
                         let mapped = engine.map_outgoing_key(key).await;
+                        {
+                            let mut set = engine.outgoing_pressed_keys.lock().await;
+                            if pressed {
+                                set.insert(mapped);
+                            } else {
+                                set.remove(&mapped);
+                            }
+                        }
+                        engine.input_events_sent.fetch_add(1, Ordering::Relaxed);
                         engine
                             .send_to_peer(Message::Input(InputEvent::Key {
                                 key: mapped,
@@ -412,6 +614,46 @@ impl EngineState {
                     }
                     CapturedLocalInput::EmergencyRelease => {
                         engine.reclaim_local_cursor(None).await;
+                        engine.emit_toast("info", "cursor_reclaimed", None);
+                    }
+                    CapturedLocalInput::ToggleSwitchCursor => {
+                        let snap = engine.session_snapshot.read().await.clone();
+                        if !snap.connected {
+                            continue;
+                        }
+                        if snap.controlling_peer {
+                            engine.reclaim_local_cursor(None).await;
+                            engine.emit_toast("info", "cursor_local", None);
+                        } else {
+                            let (edge, target_disp) = if let Some(peer) = &snap.peer {
+                                engine
+                                    .config
+                                    .read()
+                                    .await
+                                    .placements
+                                    .iter()
+                                    .find(|p| p.peer_device_id == peer.device_id)
+                                    .map(|p| (p.edge, p.target_display_id))
+                                    .unwrap_or((EdgeDirection::Right, None))
+                            } else {
+                                (EdgeDirection::Right, None)
+                            };
+                            engine.hand_off_cursor_to_peer(edge, 0.5, target_disp).await;
+                            engine.emit_toast(
+                                "info",
+                                "cursor_remote",
+                                snap.peer.map(|p| p.name),
+                            );
+                        }
+                    }
+                    CapturedLocalInput::ToggleScreenLock => {
+                        if let Ok(locked) = engine.toggle_screen_lock().await {
+                            engine.emit_toast(
+                                "info",
+                                if locked { "screen_locked" } else { "screen_unlocked" },
+                                None,
+                            );
+                        }
                     }
                 }
             }
@@ -421,15 +663,13 @@ impl EngineState {
     fn spawn_clipboard_watcher(self: &Arc<Self>) {
         let engine = self.clone();
         tauri::async_runtime::spawn(async move {
-            let mut interval = tokio::time::interval(Duration::from_millis(500));
+            let mut interval = tokio::time::interval(Duration::from_millis(850));
             loop {
                 interval.tick().await;
-                let enabled = engine.config.read().await.clipboard_sync_enabled;
-                if !enabled {
+                if !engine.session_snapshot.read().await.connected {
                     continue;
                 }
-                let connected = engine.session_snapshot.read().await.connected;
-                if !connected {
+                if !engine.config.read().await.clipboard_sync_enabled {
                     continue;
                 }
 
@@ -458,7 +698,7 @@ impl EngineState {
     fn spawn_display_watcher(self: &Arc<Self>) {
         let engine = self.clone();
         tauri::async_runtime::spawn(async move {
-            let mut interval = tokio::time::interval(Duration::from_secs(3));
+            let mut interval = tokio::time::interval(Duration::from_secs(5));
             loop {
                 interval.tick().await;
                 let latest = list_displays();
@@ -479,6 +719,9 @@ impl EngineState {
                         .update_displays(latest.clone());
                     let prof_snapshot = engine.local_profile.read().await.clone();
                     let _ = engine.app.emit("profile-updated", &prof_snapshot);
+                    engine
+                        .record_log("info", format!("Local display layout updated ({} monitor(s))", latest.len()))
+                        .await;
                     if engine.session_snapshot.read().await.connected {
                         engine
                             .send_to_peer(Message::DisplaysUpdated { displays: latest })
@@ -511,7 +754,46 @@ impl EngineState {
         });
     }
 
-    async fn map_outgoing_key(&self, key: cross_remote_core::protocol::LogicalKey) -> cross_remote_core::protocol::LogicalKey {
+    /// Exponential backoff auto-reconnect loop launched when an active session drops unexpectedly
+    /// (e.g. Wi-Fi blip or laptop sleep/wake).
+    fn spawn_backoff_reconnect(self: &Arc<Self>, peer_id: String) {
+        let engine = self.clone();
+        tauri::async_runtime::spawn(async move {
+            let delays = [2u64, 4, 8, 12, 15];
+            for (attempt, delay) in delays.iter().enumerate() {
+                tokio::time::sleep(Duration::from_secs(*delay)).await;
+                if engine.intentional_disconnect.load(Ordering::Relaxed)
+                    || engine.session_snapshot.read().await.connected
+                {
+                    return;
+                }
+                let auto_reconnect = engine.config.read().await.auto_reconnect;
+                if !auto_reconnect {
+                    return;
+                }
+                engine
+                    .record_log(
+                        "info",
+                        format!("Reconnect attempt {} for peer {}...", attempt + 1, peer_id),
+                    )
+                    .await;
+                if engine.connect_saved_device(&peer_id).await.is_ok() {
+                    engine.reconnect_count.fetch_add(1, Ordering::Relaxed);
+                    let peer_name = engine
+                        .session_snapshot
+                        .read()
+                        .await
+                        .peer
+                        .as_ref()
+                        .map(|p| p.name.clone());
+                    engine.emit_toast("success", "reconnected", peer_name);
+                    return;
+                }
+            }
+        });
+    }
+
+    async fn map_outgoing_key(&self, key: LogicalKey) -> LogicalKey {
         let cfg = self.config.read().await.smart_keymap.clone();
         let peer_os = self
             .session_snapshot
@@ -549,6 +831,7 @@ impl EngineState {
     }
 
     pub async fn reclaim_local_cursor(&self, warp_to: Option<(f64, f64)>) {
+        self.flush_outgoing_inputs().await;
         self.input_grabbed.store(false, Ordering::SeqCst);
         set_cursor_visible(true);
         if let Some((x, y)) = warp_to {
@@ -564,6 +847,7 @@ impl EngineState {
     }
 
     pub async fn connect_discovered_peer(self: &Arc<Self>, device_id: &str) -> Result<SessionSnapshot> {
+        self.intentional_disconnect.store(false, Ordering::Relaxed);
         let peers = self.discovery.get_peers().await;
         let peer = peers
             .into_iter()
@@ -581,6 +865,7 @@ impl EngineState {
     }
 
     pub async fn connect_manual_ip(self: &Arc<Self>, address: &str) -> Result<SessionSnapshot> {
+        self.intentional_disconnect.store(false, Ordering::Relaxed);
         let full_addr = if address.contains(':') {
             address.trim().to_string()
         } else {
@@ -592,7 +877,7 @@ impl EngineState {
             .split(':')
             .next()
             .and_then(|ip| ip.parse::<std::net::Ipv4Addr>().ok())
-            .map(|v4| cross_remote_core::discovery::classify_interface("", v4))
+            .map(|v4| classify_interface("", v4))
             .unwrap_or(LinkTransport::Unknown);
 
         let identity = self.config.read().await.identity_keypair()?;
@@ -606,10 +891,10 @@ impl EngineState {
         relay_addr: &str,
         room_code: &str,
     ) -> Result<SessionSnapshot> {
+        self.intentional_disconnect.store(false, Ordering::Relaxed);
         let identity = self.config.read().await.identity_keypair()?;
         let conn = connect_via_relay(relay_addr, room_code, false, &identity).await?;
         self.attach_connection(conn, true).await?;
-        // Persist relay details on the saved device entry automatically
         let snap = self.session_snapshot.read().await.clone();
         if let Some(peer) = &snap.peer {
             let mut cfg = self.config.write().await;
@@ -635,7 +920,6 @@ impl EngineState {
             .collect();
         let updated = {
             let mut cfg = self.config.write().await;
-            // Replace exact entry on manual save/edit so user can intentionally remove/edit addresses
             cfg.saved_devices.retain(|d| d.id != device.id);
             cfg.saved_devices.insert(0, device);
             cfg.save()?;
@@ -656,11 +940,8 @@ impl EngineState {
         Ok(updated)
     }
 
-    /// Smart one-click connect for any saved device:
-    /// 1) If online in live auto-discovery, uses wired-first smart endpoints.
-    /// 2) Otherwise tries saved addresses ordered by wired priority (USB/Ethernet > Wi-Fi > VPN).
-    /// 3) Finally falls back to the saved E2EE Relay room if configured.
     pub async fn connect_saved_device(self: &Arc<Self>, id: &str) -> Result<SessionSnapshot> {
+        self.intentional_disconnect.store(false, Ordering::Relaxed);
         let saved = self
             .config
             .read()
@@ -671,7 +952,6 @@ impl EngineState {
             .cloned()
             .context("saved device not found")?;
 
-        // 1) Live discovery match (freshest wired/wireless IPs)
         let peers = self.discovery.get_peers().await;
         if peers.iter().any(|p| p.device_id == saved.id) {
             if let Ok(snap) = self.connect_discovered_peer(&saved.id).await {
@@ -679,7 +959,6 @@ impl EngineState {
             }
         }
 
-        // 2) Try saved addresses ordered by link priority
         let (identity, prefer_wired, default_port) = {
             let cfg = self.config.read().await;
             (cfg.identity_keypair()?, cfg.prefer_wired, cfg.control_port)
@@ -721,7 +1000,6 @@ impl EngineState {
             }
         }
 
-        // 3) Fallback to saved E2EE Relay room if available
         if let (Some(relay_addr), Some(room_code)) =
             (saved.relay_server.as_deref(), saved.relay_room_code.as_deref())
         {
@@ -797,12 +1075,24 @@ impl EngineState {
         Ok(())
     }
 
+    async fn teardown_current_session(&self) {
+        if let Some(mut handle) = self.active_session.lock().await.take() {
+            if let Some(stop) = handle.shutdown_tx.take() {
+                let _ = stop.send(());
+            }
+        }
+        self.stop_screen_streaming_loop().await;
+        self.flush_injected_inputs().await;
+        self.reclaim_local_cursor(None).await;
+    }
+
     async fn attach_connection(
         self: &Arc<Self>,
         conn: EstablishedConnection,
         is_initiator: bool,
     ) -> Result<()> {
-        self.disconnect().await;
+        // Tear down previous session cleanly without marking intentional_disconnect
+        self.teardown_current_session().await;
 
         let EstablishedConnection {
             stream,
@@ -820,7 +1110,6 @@ impl EngineState {
             p.clone()
         };
 
-        // Exchange Hello messages over E2EE channel
         let peer_profile = if is_initiator {
             enc_tx
                 .send(
@@ -858,7 +1147,6 @@ impl EngineState {
             incoming
         };
 
-        // Check trust or request 6-digit SAS PIN approval
         let already_trusted = self
             .config
             .read()
@@ -867,7 +1155,6 @@ impl EngineState {
 
         if !already_trusted {
             if !is_initiator {
-                // Ask local user to verify SAS PIN via UI modal
                 let request_id = Uuid::new_v4().to_string();
                 let (decision_tx, decision_rx) = oneshot::channel::<bool>();
                 self.pending_pairings
@@ -906,7 +1193,6 @@ impl EngineState {
                     bail!("pairing declined by local user");
                 }
             } else {
-                // Initiator displays PIN and waits for responder approval
                 let _ = self.app.emit(
                     "pairing-outbound-pin",
                     serde_json::json!({
@@ -924,7 +1210,6 @@ impl EngineState {
                 }
             }
 
-            // Persist peer as trusted so future connections are Zero-Click!
             let mut cfg = self.config.write().await;
             cfg.trust_peer(TrustedPeer {
                 device_id: peer_profile.device_id.clone(),
@@ -934,7 +1219,6 @@ impl EngineState {
                 added_at_ms: now_ms(),
                 last_known_ips: vec![remote_addr.clone()],
             });
-            // Ensure a default placement exists for this peer (Right edge -> peer's primary monitor by default)
             if !cfg
                 .placements
                 .iter()
@@ -963,7 +1247,6 @@ impl EngineState {
                 .await
                 .update_placements(placements_clone);
         } else {
-            // Even if already trusted, ensure placement exists
             let mut cfg = self.config.write().await;
             if !cfg
                 .placements
@@ -993,8 +1276,7 @@ impl EngineState {
             }
         }
 
-        // Automatically record/update this peer in Saved Devices so it stays accessible
-        // for one-click reconnect (even when offline or across subnets).
+        // Auto-save connected peer in Saved Devices
         {
             let mut addrs = Vec::new();
             if !remote_addr.starts_with("relay://") {
@@ -1044,12 +1326,29 @@ impl EngineState {
             let _ = self.app.emit("config-updated", &updated_cfg);
         }
 
-        // Set up full-duplex message channels
+        *self.last_peer_id_for_reconnect.write().await = Some(peer_profile.device_id.clone());
+        self.discovery.set_low_power_mode(true);
+        self.record_log(
+            "info",
+            format!(
+                "Connected to {} via {} ({})",
+                peer_profile.name,
+                transport.label(),
+                remote_addr
+            ),
+        )
+        .await;
+
+        // Priority lane (input/control) + single-slot drop-oldest video lane
         let (msg_tx, mut msg_rx) = mpsc::channel::<Message>(256);
+        let latest_frame = Arc::new(Mutex::new(None::<ScreenFrame>));
+        let frame_notify = Arc::new(Notify::new());
         let (shutdown_tx, mut shutdown_rx) = oneshot::channel::<()>();
 
         *self.active_session.lock().await = Some(ActiveSessionHandle {
             tx: msg_tx.clone(),
+            latest_frame: latest_frame.clone(),
+            frame_notify: frame_notify.clone(),
             shutdown_tx: Some(shutdown_tx),
         });
 
@@ -1068,8 +1367,6 @@ impl EngineState {
             self.emit_session(&snap);
         }
 
-        // If we initiated the connection, immediately mirror our placement to the peer
-        // so both sides agree on display positions right away.
         if is_initiator {
             let placement_opt = self
                 .config
@@ -1092,25 +1389,51 @@ impl EngineState {
             }
         }
 
-        // Writer task
-        let writer_engine = self.clone();
+        // Priority-biased writer task: always drains input/control BEFORE sending any video frame
+        let writer_frame_slot = latest_frame.clone();
+        let writer_notify = frame_notify.clone();
+        let writer_frames_sent = self.frames_sent.clone();
         let writer_handle = tauri::async_runtime::spawn(async move {
-            while let Some(msg) = msg_rx.recv().await {
-                if let Err(err) = enc_tx.send(&mut write_half, &msg).await {
-                    debug!("Writer closed: {}", err);
-                    break;
+            loop {
+                tokio::select! {
+                    biased;
+                    maybe_msg = msg_rx.recv() => {
+                        let Some(msg) = maybe_msg else { break };
+                        if let Err(err) = enc_tx.send(&mut write_half, &msg).await {
+                            debug!("Priority writer closed: {}", err);
+                            break;
+                        }
+                    }
+                    _ = writer_notify.notified() => {
+                        let frame_opt = writer_frame_slot.lock().await.take();
+                        if let Some(frame) = frame_opt {
+                            if let Err(err) = enc_tx.send(&mut write_half, &Message::ScreenFrame(frame)).await {
+                                debug!("Video writer closed: {}", err);
+                                break;
+                            }
+                            writer_frames_sent.fetch_add(1, Ordering::Relaxed);
+                        }
+                    }
                 }
             }
-            let _ = writer_engine;
         });
 
-        // Heartbeat / RTT ping task
+        // Heartbeat + 6.5s dead-peer watchdog
+        let last_pong_ms = Arc::new(AtomicU64::new(now_ms()));
+        let (watchdog_tx, mut watchdog_rx) = oneshot::channel::<()>();
         let ping_tx = msg_tx.clone();
+        let ping_pong_ref = last_pong_ms.clone();
         let ping_handle = tauri::async_runtime::spawn(async move {
             let mut seq = 0u64;
             let mut interval = tokio::time::interval(Duration::from_secs(2));
             loop {
                 interval.tick().await;
+                let silent_ms = now_ms().saturating_sub(ping_pong_ref.load(Ordering::Relaxed));
+                if silent_ms > 6_500 {
+                    warn!("Peer heartbeat timed out ({}ms silent) — closing dead session", silent_ms);
+                    let _ = watchdog_tx.send(());
+                    break;
+                }
                 seq += 1;
                 if ping_tx
                     .send(Message::Ping {
@@ -1128,19 +1451,30 @@ impl EngineState {
         // Reader task
         let reader_engine = self.clone();
         let reader_tx = msg_tx.clone();
+        let reader_pong_ref = last_pong_ms.clone();
         tauri::async_runtime::spawn(async move {
+            let mut dropped_unexpectedly = false;
             loop {
                 tokio::select! {
                     _ = &mut shutdown_rx => {
                         break;
                     }
+                    _ = &mut watchdog_rx => {
+                        dropped_unexpectedly = true;
+                        reader_engine
+                            .record_log("warn", "Heartbeat timeout (6.5s) — recovering cursor and reconnecting")
+                            .await;
+                        break;
+                    }
                     res = enc_rx.recv(&mut read_half) => {
                         match res {
                             Ok(msg) => {
+                                reader_pong_ref.store(now_ms(), Ordering::Relaxed);
                                 reader_engine.handle_peer_message(msg, &reader_tx).await;
                             }
                             Err(err) => {
                                 info!("Peer stream closed: {}", err);
+                                dropped_unexpectedly = true;
                                 break;
                             }
                         }
@@ -1150,6 +1484,13 @@ impl EngineState {
             ping_handle.abort();
             writer_handle.abort();
             reader_engine.cleanup_after_disconnect().await;
+
+            if dropped_unexpectedly && !reader_engine.intentional_disconnect.load(Ordering::Relaxed) {
+                reader_engine.emit_toast("warning", "connection_lost", None);
+                if let Some(pid) = reader_engine.last_peer_id_for_reconnect.read().await.clone() {
+                    reader_engine.spawn_backoff_reconnect(pid);
+                }
+            }
         });
 
         Ok(())
@@ -1172,8 +1513,6 @@ impl EngineState {
                 target_display_id,
             } => {
                 let displays = list_displays();
-                // Use target_display_id if specified, otherwise check our placement's local_display_id,
-                // otherwise fall back to primary monitor (never an unintended sub-monitor!).
                 let peer_id = self
                     .session_snapshot
                     .read()
@@ -1258,7 +1597,7 @@ impl EngineState {
                         .await
                         .update_placements(updated_cfg.placements.clone());
                     let _ = self.app.emit("config-updated", &updated_cfg);
-                    info!("Applied mirrored display layout from peer {}", pid);
+                    self.record_log("info", "Synced mirrored display layout from peer").await;
                 }
             }
             Message::DisplaysUpdated { displays } => {
@@ -1269,11 +1608,31 @@ impl EngineState {
                 }
             }
             Message::Input(event) => {
+                self.input_events_received.fetch_add(1, Ordering::Relaxed);
+                // Track pressed keys/buttons for stuck-key protection
+                match event {
+                    InputEvent::Key { key, pressed } => {
+                        let mut set = self.injected_pressed_keys.lock().await;
+                        if pressed {
+                            set.insert(key);
+                        } else {
+                            set.remove(&key);
+                        }
+                    }
+                    InputEvent::MouseButton { button, pressed } => {
+                        let mut set = self.injected_pressed_buttons.lock().await;
+                        if pressed {
+                            set.insert(button);
+                        } else {
+                            set.remove(&button);
+                        }
+                    }
+                    _ => {}
+                }
+
                 let displays = self.local_profile.read().await.displays.clone();
                 let _ = inject_input(event, &displays);
 
-                // Seamless return: if peer is controlling us and pushes back across the entry
-                // monitor's return edge, hand the cursor smoothly back to the peer.
                 if let InputEvent::MouseMoveRel { dx, dy } = event {
                     let entry_state = *self.peer_entry_state.lock().await;
                     if let (Some((edge, entered_disp_id, return_target_disp)), Some((cx, cy))) =
@@ -1319,6 +1678,7 @@ impl EngineState {
                                     ((cx - bounds.min_x as f64) / bounds.width()).clamp(0.02, 0.98)
                                 }
                             };
+                            self.flush_injected_inputs().await;
                             *self.peer_entry_state.lock().await = None;
                             {
                                 let mut snap = self.session_snapshot.write().await;
@@ -1357,7 +1717,7 @@ impl EngineState {
             }
             Message::StartRemoteDesktop(cfg) => {
                 *self.remote_video_cfg.write().await = cfg;
-                self.start_screen_streaming_loop(reply_tx.clone()).await;
+                self.start_screen_streaming_loop().await;
             }
             Message::UpdateVideoConfig(cfg) => {
                 *self.remote_video_cfg.write().await = cfg;
@@ -1387,7 +1747,13 @@ impl EngineState {
                 if accepted {
                     self.spawn_file_upload(transfer_id, reply_tx.clone()).await;
                 } else {
-                    self.update_transfer_status(&transfer_id, "failed", None, Some("Declined by peer".into())).await;
+                    self.update_transfer_status(
+                        &transfer_id,
+                        "failed",
+                        None,
+                        Some("Declined by peer".into()),
+                    )
+                    .await;
                 }
             }
             Message::FileChunk(chunk) => {
@@ -1401,28 +1767,40 @@ impl EngineState {
                 self.handle_file_complete(transfer_id, ok, error).await;
             }
             Message::Disconnect { .. } => {
+                self.intentional_disconnect.store(true, Ordering::Relaxed);
                 self.cleanup_after_disconnect().await;
             }
             _ => {}
         }
     }
 
-    async fn start_screen_streaming_loop(self: &Arc<Self>, tx: mpsc::Sender<Message>) {
+    /// Adaptive low-power screen capture loop:
+    /// - Pushes into the single-slot drop-oldest video buffer so input never lags.
+    /// - Automatically shifts down to 5 FPS after 2.5s of static screen to save CPU & battery,
+    ///   instantly snapping back to full target FPS on any motion.
+    async fn start_screen_streaming_loop(self: &Arc<Self>) {
         self.stop_screen_streaming_loop().await;
         let (stop_tx, mut stop_rx) = oneshot::channel::<()>();
         *self.remote_capture_stop.lock().await = Some(stop_tx);
 
-        let cfg_lock = self.remote_video_cfg.clone();
+        let engine = self.clone();
         tauri::async_runtime::spawn(async move {
             let mut encoder = AdaptiveFrameEncoder::new();
             let mut first = true;
+            let mut last_motion_at = Instant::now();
+
             loop {
                 if stop_rx.try_recv().is_ok() {
                     break;
                 }
-                let cfg = cfg_lock.read().await.clone();
-                let fps = cfg.target_fps.clamp(5, 60) as u64;
-                let frame_budget = Duration::from_millis(1000 / fps);
+                let cfg = engine.remote_video_cfg.read().await.clone();
+                let target_fps = cfg.target_fps.clamp(5, 60) as u64;
+                let effective_fps = if cfg.adaptive && last_motion_at.elapsed() > Duration::from_millis(2500) {
+                    5u64.min(target_fps)
+                } else {
+                    target_fps
+                };
+                let frame_budget = Duration::from_millis(1000 / effective_fps);
                 let started = Instant::now();
 
                 let disp_idx = cfg.display_index;
@@ -1432,7 +1810,8 @@ impl EngineState {
                     match encoder.encode_if_changed(raw, &cfg, first) {
                         Ok(Some(frame)) => {
                             first = false;
-                            if tx.send(Message::ScreenFrame(frame)).await.is_err() {
+                            last_motion_at = Instant::now();
+                            if !engine.enqueue_video_frame(frame).await {
                                 break;
                             }
                         }
@@ -1452,6 +1831,28 @@ impl EngineState {
             }
             debug!("Screen capture streaming loop stopped");
         });
+    }
+
+    async fn enqueue_video_frame(&self, frame: ScreenFrame) -> bool {
+        let slot_opt = {
+            self.active_session
+                .lock()
+                .await
+                .as_ref()
+                .map(|s| (s.latest_frame.clone(), s.frame_notify.clone()))
+        };
+        let Some((slot, notify)) = slot_opt else {
+            return false;
+        };
+        {
+            let mut guard = slot.lock().await;
+            if guard.is_some() {
+                self.frames_dropped.fetch_add(1, Ordering::Relaxed);
+            }
+            *guard = Some(frame);
+        }
+        notify.notify_one();
+        true
     }
 
     async fn stop_screen_streaming_loop(&self) {
@@ -1502,6 +1903,7 @@ impl EngineState {
             }
             other => other,
         };
+        self.input_events_sent.fetch_add(1, Ordering::Relaxed);
         self.send_to_peer(Message::Input(ev)).await;
         Ok(())
     }
@@ -1519,7 +1921,6 @@ impl EngineState {
             .unwrap_or_else(|| "unnamed.bin".into());
         let total_bytes = meta.len();
 
-        // Compute SHA-256 digest
         let mut f = File::open(&path).await?;
         let mut hasher = Sha256::new();
         let mut buf = vec![0u8; 256 * 1024];
@@ -1726,6 +2127,11 @@ impl EngineState {
             if actual_sha == st.expected_sha256 {
                 self.update_transfer_status(&transfer_id, "completed", Some(st.total_bytes), None)
                     .await;
+                self.emit_toast(
+                    "success",
+                    "file_received",
+                    st.path.file_name().map(|n| n.to_string_lossy().to_string()),
+                );
             } else {
                 self.update_transfer_status(
                     &transfer_id,
@@ -1785,22 +2191,23 @@ impl EngineState {
     }
 
     pub async fn disconnect(&self) {
+        self.intentional_disconnect.store(true, Ordering::Relaxed);
+        self.flush_outgoing_inputs().await;
         self.send_to_peer(Message::Disconnect {
             reason: "User disconnected".into(),
         })
         .await;
-        if let Some(mut handle) = self.active_session.lock().await.take() {
-            if let Some(stop) = handle.shutdown_tx.take() {
-                let _ = stop.send(());
-            }
-        }
+        self.teardown_current_session().await;
         self.cleanup_after_disconnect().await;
     }
 
     async fn cleanup_after_disconnect(&self) {
         self.stop_screen_streaming_loop().await;
+        self.flush_injected_inputs().await;
         self.reclaim_local_cursor(None).await;
         *self.active_session.lock().await = None;
+        *self.peer_entry_state.lock().await = None;
+        self.discovery.set_low_power_mode(false);
         let relay_hosting = self.session_snapshot.read().await.relay_hosting;
         let mut snap = SessionSnapshot::default();
         snap.relay_hosting = relay_hosting;
@@ -1809,8 +2216,29 @@ impl EngineState {
     }
 
     pub async fn update_config(&self, new_cfg: AppConfig) -> Result<AppConfig> {
-        let old_placements = self.config.read().await.placements.clone();
+        let old_cfg = self.config.read().await.clone();
         new_cfg.save()?;
+
+        // Apply tray icon visibility change immediately
+        if old_cfg.show_tray_icon != new_cfg.show_tray_icon {
+            if let Some(tray) = self.app.tray_by_id(crate::tray::MAIN_TRAY_ID) {
+                let _ = tray.set_visible(new_cfg.show_tray_icon);
+            }
+        }
+
+        // Apply OS login autostart toggle immediately
+        if old_cfg.launch_at_login != new_cfg.launch_at_login {
+            if let Err(err) = set_launch_at_login(new_cfg.launch_at_login) {
+                warn!("Failed to update launch-at-login: {}", err);
+                self.record_log("warn", format!("Launch-at-login update failed: {}", err))
+                    .await;
+            }
+        }
+
+        // Apply global shortcuts flag immediately
+        self.shortcuts_enabled
+            .store(new_cfg.global_shortcuts_enabled, Ordering::Relaxed);
+
         {
             let mut det = self.edge_detector.lock().await;
             det.update_placements(new_cfg.placements.clone());
@@ -1823,7 +2251,7 @@ impl EngineState {
         }
         *self.config.write().await = new_cfg.clone();
 
-        // If display placement for the currently connected peer changed, mirror-sync it immediately!
+        // Mirror layout changes immediately to connected peer
         let active_peer_id = self
             .session_snapshot
             .read()
@@ -1832,7 +2260,7 @@ impl EngineState {
             .as_ref()
             .map(|p| p.device_id.clone());
         if let Some(pid) = active_peer_id {
-            let old_p = old_placements.iter().find(|p| p.peer_device_id == pid);
+            let old_p = old_cfg.placements.iter().find(|p| p.peer_device_id == pid);
             let new_p = new_cfg.placements.iter().find(|p| p.peer_device_id == pid);
             if let Some(np) = new_p {
                 if old_p != Some(np) {
@@ -1849,6 +2277,7 @@ impl EngineState {
             }
         }
 
+        let _ = self.app.emit("config-updated", &new_cfg);
         Ok(new_cfg)
     }
 
@@ -1858,6 +2287,31 @@ impl EngineState {
         let locked = cfg.edge_switch.locked;
         self.update_config(cfg).await?;
         Ok(locked)
+    }
+
+    pub async fn get_diagnostics(&self) -> DiagnosticsReport {
+        let cfg = self.config.read().await.clone();
+        let snap = self.session_snapshot.read().await.clone();
+        DiagnosticsReport {
+            app_version: crate::updater::current_version().to_string(),
+            os: OsType::current(),
+            uptime_secs: self.started_at.elapsed().as_secs(),
+            tcp_listener_ok: self.tcp_listener_ok.load(Ordering::Relaxed),
+            control_port: cfg.control_port,
+            discovery_port: cfg.discovery_port,
+            connected: snap.connected,
+            transport_label: snap.transport_label,
+            rtt_ms: snap.rtt_ms,
+            input_events_sent: self.input_events_sent.load(Ordering::Relaxed),
+            input_events_received: self.input_events_received.load(Ordering::Relaxed),
+            frames_sent: self.frames_sent.load(Ordering::Relaxed),
+            frames_dropped: self.frames_dropped.load(Ordering::Relaxed),
+            reconnect_count: self.reconnect_count.load(Ordering::Relaxed),
+            wired_upgrade_count: self.wired_upgrade_count.load(Ordering::Relaxed),
+            permissions: check_permissions(),
+            interfaces: list_local_interfaces(),
+            recent_logs: self.diagnostic_logs.read().await.iter().cloned().collect(),
+        }
     }
 
     pub async fn get_status(&self) -> LocalStatus {

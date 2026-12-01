@@ -2,6 +2,7 @@ import { invoke } from "@tauri-apps/api/core";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import type {
   AppConfig,
+  DiagnosticsReport,
   EdgeDirection,
   LocalStatus,
   MouseButton,
@@ -67,6 +68,8 @@ export const api = {
   checkForUpdates: () => invoke<UpdateInfo>("check_for_updates"),
   downloadAndInstallUpdate: (info: UpdateInfo) =>
     invoke<void>("download_and_install_update", { info }),
+  getDiagnostics: () => invoke<DiagnosticsReport>("get_diagnostics"),
+  hideMainWindow: () => invoke<void>("hide_main_window"),
   listenEvent: <T>(name: string, cb: (payload: T) => void): Promise<UnlistenFn> =>
     listen<T>(name, (ev) => cb(ev.payload)),
 };

@@ -1,5 +1,6 @@
 import React, { useState } from "react";
 import {
+  AppWindow,
   CheckCircle2,
   Download,
   ExternalLink,
@@ -256,6 +257,44 @@ export const SettingsPanel: React.FC<SettingsPanelProps> = ({
             onOpen={() => onOpenPermissionSettings("screen_recording")}
           />
         </div>
+      </section>
+
+      {/* Tray, Autostart & Global Hotkeys */}
+      <section className="apple-card p-5 space-y-4">
+        <div className="flex items-center gap-2">
+          <AppWindow className="w-4 h-4 text-blue-600" />
+          <h3 className="text-sm font-semibold text-slate-900">
+            {t.settings.startupTrayTitle}
+          </h3>
+        </div>
+
+        <ToggleRow
+          title={t.settings.minimizeToTrayTitle}
+          description={t.settings.minimizeToTrayDesc}
+          checked={config.minimize_to_tray_on_close ?? true}
+          onChange={(v) => onUpdateConfig({ ...config, minimize_to_tray_on_close: v })}
+        />
+
+        <ToggleRow
+          title={t.settings.showTrayIconTitle}
+          description={t.settings.showTrayIconDesc}
+          checked={config.show_tray_icon ?? true}
+          onChange={(v) => onUpdateConfig({ ...config, show_tray_icon: v })}
+        />
+
+        <ToggleRow
+          title={t.settings.launchAtLoginTitle}
+          description={t.settings.launchAtLoginDesc}
+          checked={config.launch_at_login ?? false}
+          onChange={(v) => onUpdateConfig({ ...config, launch_at_login: v })}
+        />
+
+        <ToggleRow
+          title={t.settings.globalShortcutsTitle}
+          description={t.settings.globalShortcutsDesc}
+          checked={config.global_shortcuts_enabled ?? true}
+          onChange={(v) => onUpdateConfig({ ...config, global_shortcuts_enabled: v })}
+        />
       </section>
 
       {/* Smart Keymap & Behavior */}

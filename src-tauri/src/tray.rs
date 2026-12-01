@@ -7,24 +7,23 @@ use tauri::{
 
 use crate::engine::EngineState;
 
-pub fn setup_tray(app: &App, engine: Arc<EngineState>) -> tauri::Result<()> {
-    let show_item = MenuItem::with_id(app, "show", "Open Cross Remote", true, None::<&str>)?;
+pub const MAIN_TRAY_ID: &str = "main-tray";
+
+pub fn setup_tray(app: &App, engine: Arc<EngineState>, initial_visible: bool) -> tauri::Result<()> {
+    let toggle_item = MenuItem::with_id(app, "toggle_window", "Show / Hide Cross Remote", true, None::<&str>)?;
     let lock_item = MenuItem::with_id(app, "toggle_lock", "Toggle Screen Lock", true, None::<&str>)?;
     let reclaim_item = MenuItem::with_id(app, "reclaim", "Reclaim Local Cursor", true, None::<&str>)?;
     let quit_item = MenuItem::with_id(app, "quit", "Quit Cross Remote", true, None::<&str>)?;
 
-    let menu = Menu::with_items(app, &[&show_item, &lock_item, &reclaim_item, &quit_item])?;
+    let menu = Menu::with_items(app, &[&toggle_item, &lock_item, &reclaim_item, &quit_item])?;
 
     let eng_menu = engine.clone();
-    let mut builder = TrayIconBuilder::new()
+    let mut builder = TrayIconBuilder::with_id(MAIN_TRAY_ID)
         .menu(&menu)
         .tooltip("Cross Remote — Seamless Control & Remote Desktop")
         .on_menu_event(move |app, event| match event.id.as_ref() {
-            "show" => {
-                if let Some(w) = app.get_webview_window("main") {
-                    let _ = w.show();
-                    let _ = w.set_focus();
-                }
+            "toggle_window" => {
+                toggle_main_window(app);
             }
             "toggle_lock" => {
                 let e = eng_menu.clone();
@@ -50,10 +49,7 @@ pub fn setup_tray(app: &App, engine: Arc<EngineState>) -> tauri::Result<()> {
                 ..
             } = event
             {
-                if let Some(w) = tray.app_handle().get_webview_window("main") {
-                    let _ = w.show();
-                    let _ = w.set_focus();
-                }
+                toggle_main_window(tray.app_handle());
             }
         });
 
@@ -61,6 +57,22 @@ pub fn setup_tray(app: &App, engine: Arc<EngineState>) -> tauri::Result<()> {
         builder = builder.icon(icon.clone());
     }
 
-    builder.build(app)?;
+    let tray = builder.build(app)?;
+    if !initial_visible {
+        let _ = tray.set_visible(false);
+    }
     Ok(())
+}
+
+fn toggle_main_window(app: &tauri::AppHandle) {
+    if let Some(w) = app.get_webview_window("main") {
+        let visible = w.is_visible().unwrap_or(false);
+        if visible {
+            let _ = w.hide();
+        } else {
+            let _ = w.show();
+            let _ = w.unminimize();
+            let _ = w.set_focus();
+        }
+    }
 }

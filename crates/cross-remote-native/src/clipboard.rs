@@ -6,20 +6,32 @@ use sha2::{Digest, Sha256};
 use std::borrow::Cow;
 use std::io::Cursor;
 
-/// Stateful clipboard bridge with SHA-256 loop prevention so updates received
-/// from the remote machine are never echoed back.
+/// Low-overhead stateful clipboard bridge that reuses the OS clipboard handle
+/// and uses SHA-256 loop prevention so remote updates are never echoed back.
 pub struct ClipboardBridge {
+    handle: Option<Clipboard>,
     last_hash: Option<[u8; 32]>,
 }
 
 impl ClipboardBridge {
     pub fn new() -> Self {
-        let mut bridge = Self { last_hash: None };
-        // Seed initial hash so startup does not blast stale clipboard immediately
+        let mut bridge = Self {
+            handle: Clipboard::new().ok(),
+            last_hash: None,
+        };
         if let Ok(Some((_, hash))) = bridge.read_current_with_hash() {
             bridge.last_hash = Some(hash);
         }
         bridge
+    }
+
+    fn ensure_handle(&mut self) -> Result<&mut Clipboard> {
+        if self.handle.is_none() {
+            self.handle = Some(Clipboard::new().context("failed to open OS clipboard")?);
+        }
+        self.handle
+            .as_mut()
+            .context("clipboard handle unavailable")
     }
 
     fn hash_bytes(tag: u8, bytes: &[u8]) -> [u8; 32] {
@@ -29,13 +41,17 @@ impl ClipboardBridge {
         hasher.finalize().into()
     }
 
-    fn read_current_with_hash(&self) -> Result<Option<(ClipboardPayload, [u8; 32])>> {
-        let mut cb = Clipboard::new().context("failed to open OS clipboard")?;
+    fn read_current_with_hash(&mut self) -> Result<Option<(ClipboardPayload, [u8; 32])>> {
+        let last_hash = self.last_hash;
+        let cb = self.ensure_handle()?;
 
-        // Check text first (fast path)
+        // Check text first (fast path — avoids reading images when text is present)
         if let Ok(text) = cb.get_text() {
             if !text.is_empty() && text.len() <= 4 * 1024 * 1024 {
                 let hash = Self::hash_bytes(1, text.as_bytes());
+                if Some(hash) == last_hash {
+                    return Ok(None);
+                }
                 return Ok(Some((ClipboardPayload::Text(text), hash)));
             }
         }
@@ -44,7 +60,7 @@ impl ClipboardBridge {
         if let Ok(img) = cb.get_image() {
             if img.width > 0 && img.height > 0 && img.bytes.len() <= 32 * 1024 * 1024 {
                 let hash = Self::hash_bytes(2, &img.bytes);
-                if Some(hash) == self.last_hash {
+                if Some(hash) == last_hash {
                     return Ok(None);
                 }
                 let rgba_buf: ImageBuffer<Rgba<u8>, Vec<u8>> = ImageBuffer::from_raw(
@@ -86,10 +102,10 @@ impl ClipboardBridge {
 
     /// Applies an incoming remote clipboard payload to the local OS clipboard.
     pub fn apply_remote(&mut self, payload: &ClipboardPayload) -> Result<()> {
-        let mut cb = Clipboard::new().context("failed to open OS clipboard")?;
         match payload {
             ClipboardPayload::Text(text) => {
                 self.last_hash = Some(Self::hash_bytes(1, text.as_bytes()));
+                let cb = self.ensure_handle()?;
                 cb.set_text(text.clone())?;
             }
             ClipboardPayload::ImagePng { png_bytes, .. } => {
@@ -97,6 +113,7 @@ impl ClipboardBridge {
                 let (w, h) = decoded.dimensions();
                 let raw = decoded.into_raw();
                 self.last_hash = Some(Self::hash_bytes(2, &raw));
+                let cb = self.ensure_handle()?;
                 cb.set_image(ImageData {
                     width: w as usize,
                     height: h as usize,

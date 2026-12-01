@@ -552,9 +552,17 @@ fn update_injected_modifier_mask(key: LogicalKey, pressed: bool) {
 
 struct TapContext {
     grabbed: Arc<AtomicBool>,
+    shortcuts_enabled: Arc<AtomicBool>,
     tx: SyncSender<CapturedLocalInput>,
     tap_port: CFMachPortRef,
     last_flags: AtomicU64,
+}
+
+fn has_shortcut_mods(flags: u64) -> bool {
+    let opt = (flags & K_CG_EVENT_FLAG_MASK_ALTERNATE) != 0;
+    let cmd_or_ctrl =
+        (flags & K_CG_EVENT_FLAG_MASK_COMMAND != 0) || (flags & K_CG_EVENT_FLAG_MASK_CONTROL != 0);
+    opt && cmd_or_ctrl
 }
 
 extern "C" fn event_tap_callback(
@@ -581,6 +589,32 @@ extern "C" fn event_tap_callback(
     let user_data = unsafe { CGEventGetIntegerValueField(event, K_CG_EVENT_SOURCE_USER_DATA) };
     if user_data == INJECTED_USER_DATA_TAG {
         return event;
+    }
+
+    // Global hotkeys work whether cursor is local or grabbed
+    if event_type == K_CG_EVENT_KEY_DOWN {
+        let code = unsafe { CGEventGetIntegerValueField(event, K_CG_KEYBOARD_EVENT_KEYCODE) } as u16;
+        let flags = unsafe { CGEventGetFlags(event) };
+        let key = macos_keycode_to_logical(code);
+
+        if has_shortcut_mods(flags) {
+            if key == LogicalKey::Escape {
+                ctx.grabbed.store(false, Ordering::SeqCst);
+                set_cursor_visible(true);
+                let _ = ctx.tx.try_send(CapturedLocalInput::EmergencyRelease);
+                return ptr::null_mut();
+            }
+            if ctx.shortcuts_enabled.load(Ordering::Relaxed) {
+                if key == LogicalKey::S {
+                    let _ = ctx.tx.try_send(CapturedLocalInput::ToggleSwitchCursor);
+                    return ptr::null_mut();
+                }
+                if key == LogicalKey::L {
+                    let _ = ctx.tx.try_send(CapturedLocalInput::ToggleScreenLock);
+                    return ptr::null_mut();
+                }
+            }
+        }
     }
 
     let is_grabbed = ctx.grabbed.load(Ordering::Relaxed);
@@ -706,6 +740,7 @@ extern "C" fn event_tap_callback(
 
 pub fn start_input_hook(
     grabbed: Arc<AtomicBool>,
+    shortcuts_enabled: Arc<AtomicBool>,
     tx: SyncSender<CapturedLocalInput>,
 ) -> Result<()> {
     std::thread::Builder::new()
@@ -726,8 +761,23 @@ pub fn start_input_hook(
                 | (1u64 << K_CG_EVENT_OTHER_MOUSE_UP)
                 | (1u64 << K_CG_EVENT_OTHER_MOUSE_DRAGGED);
 
+            // Wait gently until Accessibility permission is granted so the user never
+            // has to restart the app after toggling the permission in System Settings.
+            let mut logged_wait = false;
+            loop {
+                if unsafe { AXIsProcessTrusted() } {
+                    break;
+                }
+                if !logged_wait {
+                    warn!("Waiting for macOS Accessibility permission (will activate automatically once granted)...");
+                    logged_wait = true;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(2500));
+            }
+
             let ctx = Box::into_raw(Box::new(TapContext {
                 grabbed,
+                shortcuts_enabled,
                 tx,
                 tap_port: ptr::null_mut(),
                 last_flags: AtomicU64::new(0),
@@ -745,7 +795,7 @@ pub fn start_input_hook(
             };
 
             if tap.is_null() {
-                warn!("CGEventTapCreate returned null — Accessibility permission not yet granted.");
+                warn!("CGEventTapCreate returned null even after trust check.");
                 unsafe { drop(Box::from_raw(ctx)) };
                 return;
             }
@@ -764,5 +814,43 @@ pub fn start_input_hook(
                 CFRunLoopRun();
             }
         })?;
+    Ok(())
+}
+
+pub fn set_launch_at_login(enabled: bool) -> Result<()> {
+    let home = std::env::var("HOME").context("HOME env not set")?;
+    let agents_dir = std::path::PathBuf::from(home).join("Library/LaunchAgents");
+    let plist_path = agents_dir.join("io.crossremote.desktop.plist");
+
+    if !enabled {
+        if plist_path.exists() {
+            let _ = std::fs::remove_file(&plist_path);
+        }
+        return Ok(());
+    }
+
+    std::fs::create_dir_all(&agents_dir)?;
+    let exe = std::env::current_exe().context("cannot determine executable path")?;
+    let exe_str = exe.to_string_lossy();
+    let plist = format!(
+        r#"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>Label</key>
+    <string>io.crossremote.desktop</string>
+    <key>ProgramArguments</key>
+    <array>
+        <string>{}</string>
+        <string>--minimized</string>
+    </array>
+    <key>RunAtLoad</key>
+    <true/>
+</dict>
+</plist>
+"#,
+        exe_str
+    );
+    std::fs::write(&plist_path, plist)?;
     Ok(())
 }

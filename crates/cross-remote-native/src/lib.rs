@@ -41,6 +41,10 @@ pub enum CapturedLocalInput {
     Key { key: LogicalKey, pressed: bool },
     /// Emergency local escape shortcut pressed (Ctrl+Alt+Esc / Cmd+Opt+Esc).
     EmergencyRelease,
+    /// Global shortcut (Cmd+Opt+S / Ctrl+Alt+S) to toggle cursor between screens.
+    ToggleSwitchCursor,
+    /// Global shortcut (Cmd+Opt+L / Ctrl+Alt+L) to lock/unlock cursor on current screen.
+    ToggleScreenLock,
 }
 
 pub fn list_displays() -> Vec<DisplayInfo> {
@@ -184,19 +188,36 @@ pub fn open_permission_settings(kind: &str) -> Result<()> {
 
 pub fn start_input_hook(
     grabbed: Arc<AtomicBool>,
+    shortcuts_enabled: Arc<AtomicBool>,
     tx: SyncSender<CapturedLocalInput>,
 ) -> Result<()> {
     #[cfg(target_os = "macos")]
     {
-        macos::start_input_hook(grabbed, tx)
+        macos::start_input_hook(grabbed, shortcuts_enabled, tx)
     }
     #[cfg(target_os = "windows")]
     {
-        windows::start_input_hook(grabbed, tx)
+        windows::start_input_hook(grabbed, shortcuts_enabled, tx)
     }
     #[cfg(not(any(target_os = "macos", target_os = "windows")))]
     {
-        let _ = (grabbed, tx);
+        let _ = (grabbed, shortcuts_enabled, tx);
+        Ok(())
+    }
+}
+
+pub fn set_launch_at_login(enabled: bool) -> Result<()> {
+    #[cfg(target_os = "macos")]
+    {
+        macos::set_launch_at_login(enabled)
+    }
+    #[cfg(target_os = "windows")]
+    {
+        windows::set_launch_at_login(enabled)
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    {
+        let _ = enabled;
         Ok(())
     }
 }

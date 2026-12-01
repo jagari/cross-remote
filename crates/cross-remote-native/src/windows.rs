@@ -33,6 +33,7 @@ use crate::{CapturedLocalInput, PermissionStatus, RawCaptureFrame};
 
 struct HookGlobals {
     grabbed: Arc<AtomicBool>,
+    shortcuts_enabled: Arc<AtomicBool>,
     tx: SyncSender<CapturedLocalInput>,
     anchor_x: AtomicI32,
     anchor_y: AtomicI32,
@@ -501,27 +502,41 @@ unsafe extern "system" fn keyboard_hook_proc(code: i32, wparam: WPARAM, lparam: 
             if (info.flags.0 & LLKHF_INJECTED.0) != 0 {
                 return CallNextHookEx(HHOOK::default(), code, wparam, lparam);
             }
-            if !g.grabbed.load(Ordering::Relaxed) {
-                return CallNextHookEx(HHOOK::default(), code, wparam, lparam);
-            }
 
             let msg = wparam.0 as u32;
             let pressed = msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN;
             let released = msg == WM_KEYUP || msg == WM_SYSKEYUP;
-            if pressed || released {
-                let key = windows_vk_to_logical(info.vkCode as u16);
 
-                // Emergency release: Ctrl+Alt+Esc
-                if pressed && key == LogicalKey::Escape {
-                    let ctrl = (GetAsyncKeyState(0x11) as u16 & 0x8000) != 0;
-                    let alt = (GetAsyncKeyState(0x12) as u16 & 0x8000) != 0;
-                    if ctrl && alt {
+            // Global hotkeys work both locally and when grabbed
+            if pressed {
+                let key = windows_vk_to_logical(info.vkCode as u16);
+                let ctrl = (GetAsyncKeyState(0x11) as u16 & 0x8000) != 0;
+                let alt = (GetAsyncKeyState(0x12) as u16 & 0x8000) != 0;
+                if ctrl && alt {
+                    if key == LogicalKey::Escape {
                         g.grabbed.store(false, Ordering::SeqCst);
                         let _ = g.tx.try_send(CapturedLocalInput::EmergencyRelease);
                         return LRESULT(1);
                     }
+                    if g.shortcuts_enabled.load(Ordering::Relaxed) {
+                        if key == LogicalKey::S {
+                            let _ = g.tx.try_send(CapturedLocalInput::ToggleSwitchCursor);
+                            return LRESULT(1);
+                        }
+                        if key == LogicalKey::L {
+                            let _ = g.tx.try_send(CapturedLocalInput::ToggleScreenLock);
+                            return LRESULT(1);
+                        }
+                    }
                 }
+            }
 
+            if !g.grabbed.load(Ordering::Relaxed) {
+                return CallNextHookEx(HHOOK::default(), code, wparam, lparam);
+            }
+
+            if pressed || released {
+                let key = windows_vk_to_logical(info.vkCode as u16);
                 let _ = g.tx.try_send(CapturedLocalInput::Key { key, pressed });
                 return LRESULT(1);
             }
@@ -532,10 +547,12 @@ unsafe extern "system" fn keyboard_hook_proc(code: i32, wparam: WPARAM, lparam: 
 
 pub fn start_input_hook(
     grabbed: Arc<AtomicBool>,
+    shortcuts_enabled: Arc<AtomicBool>,
     tx: SyncSender<CapturedLocalInput>,
 ) -> Result<()> {
     let _ = HOOK_GLOBALS.set(HookGlobals {
         grabbed,
+        shortcuts_enabled,
         tx,
         anchor_x: AtomicI32::new(640),
         anchor_y: AtomicI32::new(360),
@@ -557,5 +574,38 @@ pub fn start_input_hook(
                 DispatchMessageW(&msg);
             }
         })?;
+    Ok(())
+}
+
+pub fn set_launch_at_login(enabled: bool) -> Result<()> {
+    use std::process::Command;
+    const RUN_KEY: &str = r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run";
+    const VALUE_NAME: &str = "CrossRemote";
+
+    if enabled {
+        let exe = std::env::current_exe().context("cannot determine executable path")?;
+        let cmd_val = format!("\"{}\" --minimized", exe.to_string_lossy());
+        let status = Command::new("reg")
+            .args([
+                "add",
+                RUN_KEY,
+                "/v",
+                VALUE_NAME,
+                "/t",
+                "REG_SZ",
+                "/d",
+                &cmd_val,
+                "/f",
+            ])
+            .status()
+            .context("failed to invoke reg.exe")?;
+        if !status.success() {
+            bail!("reg add failed with status {}", status);
+        }
+    } else {
+        let _ = Command::new("reg")
+            .args(["delete", RUN_KEY, "/v", VALUE_NAME, "/f"])
+            .status();
+    }
     Ok(())
 }

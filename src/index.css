@@ -18,6 +18,8 @@
   body,
   #root {
     height: 100%;
+    width: 100%;
+    overflow: hidden;
     font-family: var(--font-sans);
     background-color: var(--color-canvas);
     color: #111827;
@@ -34,6 +36,12 @@
 
 .font-mono-code {
   font-family: var(--font-mono);
+}
+
+.scroll-stable {
+  overflow-y: auto;
+  overflow-x: hidden;
+  scrollbar-gutter: stable;
 }
 
 .apple-card {
