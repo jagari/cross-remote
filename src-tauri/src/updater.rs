@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use tauri::{AppHandle, Emitter};
 use tokio::fs::File;
 use tokio::io::AsyncWriteExt;
-use tracing::{info, warn};
+use tracing::info;
 
 const GITHUB_RELEASES_LATEST_URL: &str =
     "https://api.github.com/repos/jagari/cross-remote/releases/latest";
@@ -73,19 +73,24 @@ pub fn is_newer_version(current: &str, latest: &str) -> bool {
     }
 }
 
+/// Selects the fastest in-place patchable release asset for the current OS & architecture.
+/// - macOS: prefers `.app.tar.gz` (fast atomic bundle swap without DMG mount) with `.dmg` fallback.
+/// - Windows: prefers `-setup.exe` (NSIS silent `/S` in-place patch) with `.msi` fallback.
 fn select_platform_asset(assets: &[GhAsset]) -> Option<&GhAsset> {
     #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
     {
         assets
             .iter()
-            .find(|a| a.name.ends_with("aarch64.dmg"))
+            .find(|a| a.name.ends_with("aarch64.app.tar.gz"))
+            .or_else(|| assets.iter().find(|a| a.name.ends_with("aarch64.dmg")))
             .or_else(|| assets.iter().find(|a| a.name.ends_with(".dmg")))
     }
     #[cfg(all(target_os = "macos", target_arch = "x86_64"))]
     {
         assets
             .iter()
-            .find(|a| a.name.ends_with("x64.dmg"))
+            .find(|a| a.name.ends_with("x64.app.tar.gz"))
+            .or_else(|| assets.iter().find(|a| a.name.ends_with("x64.dmg")))
             .or_else(|| assets.iter().find(|a| a.name.ends_with(".dmg")))
     }
     #[cfg(target_os = "windows")]
@@ -176,7 +181,7 @@ pub async fn download_and_install_update(app: AppHandle, info: UpdateInfo) -> Re
     tokio::fs::create_dir_all(&dest_dir).await?;
     let dest_path = dest_dir.join(&file_name);
 
-    emit_progress(&app, "downloading", 0, info.asset_size.unwrap_or(0), "Downloading update...");
+    emit_progress(&app, "downloading", 0, info.asset_size.unwrap_or(0), "Downloading patch...");
 
     let client = reqwest::Client::builder()
         .user_agent(format!("CrossRemote/{}", current_version()))
@@ -217,31 +222,33 @@ pub async fn download_and_install_update(app: AppHandle, info: UpdateInfo) -> Re
     file.flush().await?;
     drop(file);
 
-    // SHA-256 verification if GitHub provided a digest
     emit_progress(&app, "verifying", downloaded, total, "Verifying SHA-256 checksum...");
     if let Some(expected) = &info.expected_sha256 {
         let actual = format!("{:x}", hasher.finalize());
         if actual != expected.to_ascii_lowercase() {
             let _ = tokio::fs::remove_file(&dest_path).await;
-            bail!("SHA-256 checksum mismatch for downloaded installer");
+            bail!("SHA-256 checksum mismatch for downloaded update");
         }
         info!("Update SHA-256 verified: {}", actual);
     }
 
-    emit_progress(&app, "installing", total, total, "Installing update...");
+    emit_progress(&app, "installing", total, total, "Applying in-place patch...");
+
+    // Ensure local cursor is always safely released before patching & restarting
+    cross_remote_native::exit_cursor_grab();
 
     let install_path = dest_path.clone();
-    let install_res = tokio::task::spawn_blocking(move || install_downloaded_asset(&install_path))
+    let install_res = tokio::task::spawn_blocking(move || stage_and_spawn_patcher(&install_path))
         .await
-        .context("installer task panicked")?;
+        .context("patcher task panicked")?;
 
     match install_res {
         Ok(should_exit) => {
-            emit_progress(&app, "restarting", total, total, "Restarting Cross Remote...");
+            emit_progress(&app, "restarting", total, total, "Patching & restarting...");
             if should_exit {
                 let app_clone = app.clone();
                 tauri::async_runtime::spawn(async move {
-                    tokio::time::sleep(std::time::Duration::from_millis(600)).await;
+                    tokio::time::sleep(std::time::Duration::from_millis(350)).await;
                     app_clone.exit(0);
                 });
             }
@@ -254,11 +261,15 @@ pub async fn download_and_install_update(app: AppHandle, info: UpdateInfo) -> Re
     }
 }
 
+/// macOS true in-place patcher:
+/// 1) Extracts `.app` from `.app.tar.gz` (or mounts `.dmg` as fallback) into a staging dir.
+/// 2) Spawns a detached shell helper that waits for this PID to exit, atomically swaps
+///    the `.app` bundle (with automatic rollback on failure), clears quarantine xattrs,
+///    and relaunches the patched app automatically.
 #[cfg(target_os = "macos")]
-fn install_downloaded_asset(installer_path: &Path) -> Result<bool> {
+fn stage_and_spawn_patcher(archive_path: &Path) -> Result<bool> {
     use std::process::Command;
 
-    // Detect if we are currently running inside an `.app` bundle
     let current_exe = std::env::current_exe().ok();
     let target_app: PathBuf = current_exe
         .as_deref()
@@ -269,101 +280,221 @@ fn install_downloaded_asset(installer_path: &Path) -> Result<bool> {
         .map(|p| p.to_path_buf())
         .unwrap_or_else(|| PathBuf::from("/Applications/Cross Remote.app"));
 
-    if installer_path.extension().and_then(|e| e.to_str()) == Some("dmg") {
-        let mount_point = std::env::temp_dir().join(format!("cr-dmg-{}", std::process::id()));
-        let _ = std::fs::create_dir_all(&mount_point);
+    let staging_dir = std::env::temp_dir().join(format!("cr-patch-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&staging_dir);
+    std::fs::create_dir_all(&staging_dir)?;
 
+    let fname = archive_path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("");
+
+    let staged_app: Option<PathBuf> = if fname.ends_with(".tar.gz") || fname.ends_with(".tgz") {
+        let status = Command::new("tar")
+            .args([
+                "-xzf",
+                archive_path.to_str().unwrap_or(""),
+                "-C",
+                staging_dir.to_str().unwrap_or(""),
+            ])
+            .status()
+            .context("failed to extract .app.tar.gz")?;
+        if !status.success() {
+            bail!("tar extraction failed");
+        }
+        find_app_bundle(&staging_dir)
+    } else if fname.ends_with(".dmg") {
+        let mount_point = staging_dir.join("dmg_mount");
+        std::fs::create_dir_all(&mount_point)?;
         let attach = Command::new("hdiutil")
             .args([
                 "attach",
                 "-nobrowse",
                 "-readonly",
                 "-mountpoint",
-                mount_point.to_str().unwrap_or("/tmp/cr-dmg"),
-                installer_path.to_str().unwrap_or(""),
+                mount_point.to_str().unwrap_or(""),
+                archive_path.to_str().unwrap_or(""),
             ])
             .status();
 
         if attach.map(|s| s.success()).unwrap_or(false) {
-            let bundled_app = std::fs::read_dir(&mount_point)
-                .ok()
-                .and_then(|entries| {
-                    entries
-                        .flatten()
-                        .map(|e| e.path())
-                        .find(|p| p.extension().and_then(|e| e.to_str()) == Some("app"))
-                });
-
-            if let Some(src_app) = bundled_app {
-                let backup = target_app.with_extension("app.old");
-                let _ = std::fs::remove_dir_all(&backup);
-                let moved = if target_app.exists() {
-                    std::fs::rename(&target_app, &backup).is_ok()
+            let copied = if let Some(src_app) = find_app_bundle(&mount_point) {
+                let dst = staging_dir.join("Cross Remote.app");
+                let ok = Command::new("ditto")
+                    .arg(&src_app)
+                    .arg(&dst)
+                    .status()
+                    .map(|s| s.success())
+                    .unwrap_or(false);
+                if ok {
+                    Some(dst)
                 } else {
-                    true
-                };
-
-                let copied = if moved {
-                    Command::new("ditto")
-                        .arg(&src_app)
-                        .arg(&target_app)
-                        .status()
-                        .map(|s| s.success())
-                        .unwrap_or(false)
-                } else {
-                    false
-                };
-
-                let _ = Command::new("hdiutil")
-                    .args(["detach", "-quiet", mount_point.to_str().unwrap_or("")])
-                    .status();
-                let _ = std::fs::remove_dir_all(&mount_point);
-
-                if copied {
-                    let _ = std::fs::remove_dir_all(&backup);
-                    info!("Updated macOS app at {:?}; relaunching", target_app);
-                    let _ = Command::new("open").arg("-n").arg(&target_app).spawn();
-                    return Ok(true);
-                } else if backup.exists() {
-                    let _ = std::fs::rename(&backup, &target_app);
+                    None
                 }
             } else {
-                let _ = Command::new("hdiutil")
-                    .args(["detach", "-quiet", mount_point.to_str().unwrap_or("")])
-                    .status();
-            }
+                None
+            };
+            let _ = Command::new("hdiutil")
+                .args(["detach", "-quiet", mount_point.to_str().unwrap_or("")])
+                .status();
+            copied
+        } else {
+            None
         }
+    } else {
+        None
+    };
 
-        // Fallback: open the DMG directly so user can drag & replace
-        warn!("Automatic .app swap unavailable; opening DMG installer instead");
-        Command::new("open").arg(installer_path).spawn()?;
+    let Some(new_app) = staged_app else {
+        tracing::warn!("Could not stage .app bundle; falling back to opening installer");
+        Command::new("open").arg(archive_path).spawn()?;
         return Ok(false);
-    }
+    };
 
-    Command::new("open").arg(installer_path).spawn()?;
-    Ok(false)
+    // Spawn detached atomic swap + relaunch script that runs right after this PID exits
+    let pid = std::process::id();
+    let script_path = staging_dir.join("apply_patch.sh");
+    let script = format!(
+        r#"#!/bin/sh
+PID={pid}
+NEW_APP="{new_app}"
+TARGET_APP="{target_app}"
+BACKUP_APP="${{TARGET_APP}}.bak"
+ARCHIVE="{archive}"
+STAGING="{staging}"
+
+# Wait up to 10s for running app to exit cleanly
+i=0
+while kill -0 "$PID" 2>/dev/null && [ $i -lt 50 ]; do
+  sleep 0.2
+  i=$((i + 1))
+done
+
+rm -rf "$BACKUP_APP"
+if [ -e "$TARGET_APP" ]; then
+  mv "$TARGET_APP" "$BACKUP_APP" || exit 1
+fi
+
+if mv "$NEW_APP" "$TARGET_APP" 2>/dev/null || ditto "$NEW_APP" "$TARGET_APP"; then
+  rm -rf "$BACKUP_APP"
+  xattr -dr com.apple.quarantine "$TARGET_APP" 2>/dev/null || true
+  open -n "$TARGET_APP"
+else
+  # Roll back on failure
+  if [ -e "$BACKUP_APP" ]; then
+    mv "$BACKUP_APP" "$TARGET_APP"
+  fi
+  open "$ARCHIVE"
+fi
+
+rm -rf "$STAGING" "$ARCHIVE"
+"#,
+        pid = pid,
+        new_app = new_app.to_string_lossy(),
+        target_app = target_app.to_string_lossy(),
+        archive = archive_path.to_string_lossy(),
+        staging = staging_dir.to_string_lossy(),
+    );
+
+    std::fs::write(&script_path, script)?;
+    let _ = Command::new("chmod").arg("+x").arg(&script_path).status();
+    Command::new("/bin/sh")
+        .arg(&script_path)
+        .spawn()
+        .context("failed to spawn macOS patch helper")?;
+
+    info!("Spawned macOS atomic in-place patcher for {:?}", target_app);
+    Ok(true)
 }
 
+#[cfg(target_os = "macos")]
+fn find_app_bundle(dir: &Path) -> Option<PathBuf> {
+    std::fs::read_dir(dir).ok()?.flatten().map(|e| e.path()).find(|p| {
+        p.extension().and_then(|e| e.to_str()) == Some("app")
+    })
+}
+
+/// Windows true silent in-place patcher:
+/// Spawns a hidden PowerShell helper (`CREATE_NO_WINDOW`) that:
+/// 1) Waits for the current Cross Remote PID to exit so binaries are unlocked.
+/// 2) Runs the NSIS installer silently (`/S`) — overwriting in-place with zero wizard prompts.
+/// 3) Automatically relaunches the freshly patched `cross-remote-app.exe` and cleans up temp files.
 #[cfg(target_os = "windows")]
-fn install_downloaded_asset(installer_path: &Path) -> Result<bool> {
+fn stage_and_spawn_patcher(installer_path: &Path) -> Result<bool> {
+    use std::os::windows::process::CommandExt;
     use std::process::Command;
 
-    if installer_path.extension().and_then(|e| e.to_str()) == Some("msi") {
-        Command::new("msiexec")
-            .arg("/i")
-            .arg(installer_path)
-            .spawn()
-            .context("failed to launch MSI installer")?;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+    let current_exe = std::env::current_exe().context("cannot resolve current exe path")?;
+    let pid = std::process::id();
+    let is_msi = installer_path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|s| s.eq_ignore_ascii_case("msi"))
+        .unwrap_or(false);
+
+    let script_path = std::env::temp_dir().join(format!("cr-patch-{}.ps1", pid));
+    let installer_str = installer_path.to_string_lossy().replace('\'', "''");
+    let exe_str = current_exe.to_string_lossy().replace('\'', "''");
+
+    let install_cmd = if is_msi {
+        format!(
+            "Start-Process -FilePath 'msiexec.exe' -ArgumentList '/i','\"{}\"' ,'/qn','/norestart' -Wait",
+            installer_str
+        )
     } else {
-        Command::new(installer_path)
-            .spawn()
-            .context("failed to launch Windows setup installer")?;
-    }
+        // NSIS silent in-place update (/S) preserves user config and overwrites files cleanly
+        format!(
+            "Start-Process -FilePath '{}' -ArgumentList '/S' -Wait",
+            installer_str
+        )
+    };
+
+    let ps_script = format!(
+        r#"
+$ErrorActionPreference = 'SilentlyContinue'
+Wait-Process -Id {pid} -Timeout 15
+Start-Sleep -Milliseconds 400
+{install_cmd}
+Start-Sleep -Milliseconds 500
+if (Test-Path '{exe}') {{
+    Start-Process -FilePath '{exe}'
+}} elseif (Test-Path "$env:LOCALAPPDATA\Cross Remote\cross-remote-app.exe") {{
+    Start-Process -FilePath "$env:LOCALAPPDATA\Cross Remote\cross-remote-app.exe"
+}}
+Remove-Item -LiteralPath '{installer}' -Force
+Remove-Item -LiteralPath $MyInvocation.MyCommand.Path -Force
+"#,
+        pid = pid,
+        install_cmd = install_cmd,
+        exe = exe_str,
+        installer = installer_str,
+    );
+
+    std::fs::write(&script_path, ps_script)?;
+
+    Command::new("powershell.exe")
+        .args([
+            "-NoProfile",
+            "-NonInteractive",
+            "-ExecutionPolicy",
+            "Bypass",
+            "-WindowStyle",
+            "Hidden",
+            "-File",
+            script_path.to_str().unwrap_or(""),
+        ])
+        .creation_flags(CREATE_NO_WINDOW)
+        .spawn()
+        .context("failed to launch silent Windows patcher")?;
+
+    info!("Spawned Windows silent in-place patcher for {:?}", current_exe);
     Ok(true)
 }
 
 #[cfg(not(any(target_os = "macos", target_os = "windows")))]
-fn install_downloaded_asset(_installer_path: &Path) -> Result<bool> {
+fn stage_and_spawn_patcher(_installer_path: &Path) -> Result<bool> {
     Ok(false)
 }
 
