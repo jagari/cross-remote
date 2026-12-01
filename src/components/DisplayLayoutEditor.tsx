@@ -4,15 +4,19 @@ import {
   ArrowLeft,
   ArrowRight,
   ArrowUp,
+  Check,
   Laptop,
   Lock,
   Monitor,
   MousePointerClick,
+  RefreshCw,
   Unlock,
 } from "lucide-react";
+import type { Translations } from "../i18n";
 import type {
   AppConfig,
   DeviceProfile,
+  DisplayInfo,
   EdgeDirection,
   PeerPlacement,
   SessionSnapshot,
@@ -22,21 +26,23 @@ interface DisplayLayoutEditorProps {
   profile: DeviceProfile;
   config: AppConfig;
   session: SessionSnapshot;
+  t: Translations;
   onUpdateConfig: (cfg: AppConfig) => Promise<void>;
-  onForceSwitch: (edge: EdgeDirection) => Promise<void>;
+  onForceSwitch: (edge: EdgeDirection, targetDisplayId?: number | null) => Promise<void>;
 }
 
-const EDGES: { dir: EdgeDirection; label: string; icon: React.ComponentType<{ className?: string }> }[] = [
-  { dir: "left", label: "Left", icon: ArrowLeft },
-  { dir: "right", label: "Right", icon: ArrowRight },
-  { dir: "top", label: "Above", icon: ArrowUp },
-  { dir: "bottom", label: "Below", icon: ArrowDown },
+const EDGES: { dir: EdgeDirection; icon: React.ComponentType<{ className?: string }> }[] = [
+  { dir: "left", icon: ArrowLeft },
+  { dir: "right", icon: ArrowRight },
+  { dir: "top", icon: ArrowUp },
+  { dir: "bottom", icon: ArrowDown },
 ];
 
 export const DisplayLayoutEditor: React.FC<DisplayLayoutEditorProps> = ({
   profile,
   config,
   session,
+  t,
   onUpdateConfig,
   onForceSwitch,
 }) => {
@@ -53,27 +59,29 @@ export const DisplayLayoutEditor: React.FC<DisplayLayoutEditorProps> = ({
     config.trusted_peers[0]?.os ??
     (profile.os === "macos" ? "windows" : "macos");
 
+  const localDisplays = profile.displays;
+  const peerDisplays = session.peer?.displays ?? [];
+
   const currentPlacement: PeerPlacement =
     config.placements.find((p) => p.peer_device_id === activePeerId) ?? {
       peer_device_id: activePeerId,
       edge: "right",
       offset_ratio: 0,
+      local_display_id: null,
+      target_display_id: null,
     };
 
-  const setPlacement = async (edge: EdgeDirection, offsetRatio = currentPlacement.offset_ratio) => {
+  const patchPlacement = async (patch: Partial<PeerPlacement>) => {
     const others = config.placements.filter((p) => p.peer_device_id !== activePeerId);
-    const updated: AppConfig = {
-      ...config,
-      placements: [
-        ...others,
-        {
-          peer_device_id: activePeerId,
-          edge,
-          offset_ratio: offsetRatio,
-        },
-      ],
+    const nextPlacement: PeerPlacement = {
+      ...currentPlacement,
+      ...patch,
+      peer_device_id: activePeerId,
     };
-    await onUpdateConfig(updated);
+    await onUpdateConfig({
+      ...config,
+      placements: [...others, nextPlacement],
+    });
   };
 
   const updateEdgeConfig = async (patch: Partial<AppConfig["edge_switch"]>) => {
@@ -83,16 +91,34 @@ export const DisplayLayoutEditor: React.FC<DisplayLayoutEditorProps> = ({
     });
   };
 
+  const effectiveLocalId =
+    currentPlacement.local_display_id ??
+    localDisplays.find((d) => d.is_primary)?.id ??
+    localDisplays[0]?.id ??
+    null;
+
+  const effectiveTargetId =
+    currentPlacement.target_display_id ??
+    peerDisplays.find((d) => d.is_primary)?.id ??
+    peerDisplays[0]?.id ??
+    null;
+
   return (
     <div className="space-y-6 max-w-5xl mx-auto">
       <div className="flex flex-wrap items-end justify-between gap-4">
         <div>
-          <h2 className="text-2xl font-semibold tracking-tight text-slate-900">
-            Universal Display Layout
-          </h2>
-          <p className="text-sm text-slate-500 mt-1">
-            Arrange where your other screen sits physically — push your cursor past that edge to glide across.
-          </p>
+          <div className="flex items-center gap-2.5">
+            <h2 className="text-2xl font-semibold tracking-tight text-slate-900">
+              {t.layout.title}
+            </h2>
+            {session.connected && (
+              <span className="inline-flex items-center gap-1 text-[11px] font-semibold px-2.5 py-0.5 rounded-full bg-emerald-50 text-emerald-700 border border-emerald-200">
+                <RefreshCw className="w-3 h-3" />
+                {t.layout.syncBadge}
+              </span>
+            )}
+          </div>
+          <p className="text-sm text-slate-500 mt-1">{t.layout.subtitle}</p>
         </div>
 
         <div className="flex items-center gap-2">
@@ -106,22 +132,24 @@ export const DisplayLayoutEditor: React.FC<DisplayLayoutEditorProps> = ({
           >
             {config.edge_switch.locked ? (
               <>
-                <Lock className="w-3.5 h-3.5" /> Screen Locked
+                <Lock className="w-3.5 h-3.5" /> {t.layout.screenLocked}
               </>
             ) : (
               <>
-                <Unlock className="w-3.5 h-3.5" /> Lock to This Screen
+                <Unlock className="w-3.5 h-3.5" /> {t.layout.lockToScreen}
               </>
             )}
           </button>
 
           {session.connected && (
             <button
-              onClick={() => onForceSwitch(currentPlacement.edge)}
+              onClick={() =>
+                onForceSwitch(currentPlacement.edge, currentPlacement.target_display_id)
+              }
               className="px-4 py-2 rounded-xl bg-blue-600 hover:bg-blue-700 text-white text-xs font-semibold flex items-center gap-1.5 transition cursor-pointer"
             >
               <MousePointerClick className="w-3.5 h-3.5" />
-              Test Cursor Handoff
+              {t.layout.testHandoff}
             </button>
           )}
         </div>
@@ -129,8 +157,7 @@ export const DisplayLayoutEditor: React.FC<DisplayLayoutEditorProps> = ({
 
       {/* Apple-Style Spatial Canvas */}
       <section className="apple-card p-6">
-        <div className="relative rounded-2xl bg-gradient-to-b from-slate-100/90 to-slate-200/50 border border-slate-200/80 h-[360px] flex items-center justify-center overflow-hidden">
-          {/* Subtle dot grid */}
+        <div className="relative rounded-2xl bg-gradient-to-b from-slate-100/90 to-slate-200/50 border border-slate-200/80 h-[370px] flex items-center justify-center overflow-hidden">
           <div
             className="absolute inset-0 opacity-40"
             style={{
@@ -139,15 +166,20 @@ export const DisplayLayoutEditor: React.FC<DisplayLayoutEditorProps> = ({
             }}
           />
 
-          <div className="relative z-10 grid grid-cols-3 grid-rows-3 gap-4 items-center justify-items-center w-[580px]">
+          <div className="relative z-10 grid grid-cols-3 grid-rows-3 gap-4 items-center justify-items-center w-[640px]">
             {/* Top Slot */}
             <div className="col-start-2 row-start-1">
               <EdgeSlot
                 dir="top"
+                dirLabel={t.layout.dirLabels.top}
                 active={currentPlacement.edge === "top"}
                 peerName={activePeerName}
                 peerOs={activePeerOs}
-                onSelect={() => setPlacement("top")}
+                peerDisplays={peerDisplays}
+                selectedTargetId={effectiveTargetId}
+                t={t}
+                onSelect={() => patchPlacement({ edge: "top" })}
+                onSelectPeerMonitor={(id) => patchPlacement({ target_display_id: id })}
               />
             </div>
 
@@ -155,28 +187,44 @@ export const DisplayLayoutEditor: React.FC<DisplayLayoutEditorProps> = ({
             <div className="col-start-1 row-start-2">
               <EdgeSlot
                 dir="left"
+                dirLabel={t.layout.dirLabels.left}
                 active={currentPlacement.edge === "left"}
                 peerName={activePeerName}
                 peerOs={activePeerOs}
-                onSelect={() => setPlacement("left")}
+                peerDisplays={peerDisplays}
+                selectedTargetId={effectiveTargetId}
+                t={t}
+                onSelect={() => patchPlacement({ edge: "left" })}
+                onSelectPeerMonitor={(id) => patchPlacement({ target_display_id: id })}
               />
             </div>
 
-            {/* Center: Local Computer */}
+            {/* Center: Local Computer with multi-monitor mini diagram */}
             <div className="col-start-2 row-start-2">
-              <div className="w-44 h-28 rounded-2xl bg-gradient-to-br from-blue-600 to-indigo-600 text-white shadow-lg border-2 border-white flex flex-col items-center justify-center p-3">
-                {profile.os === "macos" ? (
-                  <Laptop className="w-6 h-6 mb-1.5 text-white/90" />
+              <div className="w-48 min-h-28 rounded-2xl bg-gradient-to-br from-blue-600 to-indigo-600 text-white shadow-lg border-2 border-white flex flex-col items-center justify-center p-3 gap-1.5">
+                <div className="flex items-center gap-1.5">
+                  {profile.os === "macos" ? (
+                    <Laptop className="w-4 h-4 text-white/90" />
+                  ) : (
+                    <Monitor className="w-4 h-4 text-white/90" />
+                  )}
+                  <span className="text-xs font-semibold truncate max-w-[140px]">
+                    {profile.name}
+                  </span>
+                </div>
+                {localDisplays.length > 1 ? (
+                  <MiniMonitorCluster
+                    displays={localDisplays}
+                    selectedId={effectiveLocalId}
+                    inverted
+                    onSelect={(id) => patchPlacement({ local_display_id: id })}
+                  />
                 ) : (
-                  <Monitor className="w-6 h-6 mb-1.5 text-white/90" />
+                  <span className="text-[10px] text-blue-100">
+                    {t.layout.thisDevice} ({localDisplays[0]?.width ?? 1920}×
+                    {localDisplays[0]?.height ?? 1080})
+                  </span>
                 )}
-                <span className="text-xs font-semibold truncate max-w-full">
-                  {profile.name}
-                </span>
-                <span className="text-[10px] text-blue-100 mt-0.5">
-                  This Device ({profile.displays[0]?.width ?? 1920}×
-                  {profile.displays[0]?.height ?? 1080})
-                </span>
               </div>
             </div>
 
@@ -184,10 +232,15 @@ export const DisplayLayoutEditor: React.FC<DisplayLayoutEditorProps> = ({
             <div className="col-start-3 row-start-2">
               <EdgeSlot
                 dir="right"
+                dirLabel={t.layout.dirLabels.right}
                 active={currentPlacement.edge === "right"}
                 peerName={activePeerName}
                 peerOs={activePeerOs}
-                onSelect={() => setPlacement("right")}
+                peerDisplays={peerDisplays}
+                selectedTargetId={effectiveTargetId}
+                t={t}
+                onSelect={() => patchPlacement({ edge: "right" })}
+                onSelectPeerMonitor={(id) => patchPlacement({ target_display_id: id })}
               />
             </div>
 
@@ -195,36 +248,120 @@ export const DisplayLayoutEditor: React.FC<DisplayLayoutEditorProps> = ({
             <div className="col-start-2 row-start-3">
               <EdgeSlot
                 dir="bottom"
+                dirLabel={t.layout.dirLabels.bottom}
                 active={currentPlacement.edge === "bottom"}
                 peerName={activePeerName}
                 peerOs={activePeerOs}
-                onSelect={() => setPlacement("bottom")}
+                peerDisplays={peerDisplays}
+                selectedTargetId={effectiveTargetId}
+                t={t}
+                onSelect={() => patchPlacement({ edge: "bottom" })}
+                onSelectPeerMonitor={(id) => patchPlacement({ target_display_id: id })}
               />
             </div>
           </div>
+        </div>
+
+        {/* Multi-Monitor Target Mapping Card */}
+        <div className="mt-5 p-4 rounded-xl bg-slate-50 border border-slate-200/80 space-y-3">
+          <div>
+            <div className="text-xs font-semibold text-slate-800">
+              {t.layout.monitorMappingTitle}
+            </div>
+            <p className="text-[11px] text-slate-500 mt-0.5">
+              {t.layout.monitorMappingDesc}
+            </p>
+          </div>
+
+          <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+            {/* Local exit monitor */}
+            <div className="space-y-1.5">
+              <label className="text-[11.5px] font-medium text-slate-700">
+                {t.layout.localMonitorLabel} ({profile.name})
+              </label>
+              <select
+                value={
+                  currentPlacement.local_display_id !== undefined &&
+                  currentPlacement.local_display_id !== null
+                    ? String(currentPlacement.local_display_id)
+                    : "auto"
+                }
+                onChange={(e) =>
+                  patchPlacement({
+                    local_display_id:
+                      e.target.value === "auto" ? null : Number(e.target.value),
+                  })
+                }
+                className="w-full px-3 py-2 rounded-xl border border-slate-200 bg-white text-xs text-slate-800 focus:outline-none focus:border-blue-500"
+              >
+                <option value="auto">{t.layout.autoPrimary}</option>
+                {localDisplays.map((d, idx) => (
+                  <option key={d.id} value={String(d.id)}>
+                    {d.is_primary ? `★ ${t.layout.primaryBadge}` : `${t.layout.subBadge} ${idx + 1}`} —{" "}
+                    {d.name} ({d.width}×{d.height})
+                  </option>
+                ))}
+              </select>
+            </div>
+
+            {/* Remote target monitor */}
+            <div className="space-y-1.5">
+              <label className="text-[11.5px] font-medium text-slate-700">
+                {t.layout.targetMonitorLabel} ({activePeerName})
+              </label>
+              <select
+                value={
+                  currentPlacement.target_display_id !== undefined &&
+                  currentPlacement.target_display_id !== null
+                    ? String(currentPlacement.target_display_id)
+                    : "auto"
+                }
+                onChange={(e) =>
+                  patchPlacement({
+                    target_display_id:
+                      e.target.value === "auto" ? null : Number(e.target.value),
+                  })
+                }
+                className="w-full px-3 py-2 rounded-xl border border-slate-200 bg-white text-xs text-slate-800 focus:outline-none focus:border-blue-500"
+              >
+                <option value="auto">{t.layout.autoPrimary}</option>
+                {peerDisplays.map((d, idx) => (
+                  <option key={d.id} value={String(d.id)}>
+                    {d.is_primary ? `★ ${t.layout.primaryBadge}` : `${t.layout.subBadge} ${idx + 1}`} —{" "}
+                    {d.name} ({d.width}×{d.height})
+                  </option>
+                ))}
+              </select>
+            </div>
+          </div>
+
+          <p className="text-[11px] text-emerald-700 flex items-center gap-1.5">
+            <RefreshCw className="w-3 h-3 shrink-0" />
+            <span>{t.layout.mirrorSyncNote}</span>
+          </p>
         </div>
 
         {/* Direction Pills & Fine Tuning */}
         <div className="mt-5 grid grid-cols-1 md:grid-cols-2 gap-6">
           <div className="space-y-3">
             <label className="text-xs font-semibold text-slate-700">
-              Peer Position Relative to This Screen
+              {t.layout.peerPositionLabel}
             </label>
             <div className="grid grid-cols-4 gap-2">
-              {EDGES.map(({ dir, label, icon: Icon }) => {
+              {EDGES.map(({ dir, icon: Icon }) => {
                 const active = currentPlacement.edge === dir;
                 return (
                   <button
                     key={dir}
-                    onClick={() => setPlacement(dir)}
-                    className={`py-2 px-3 rounded-xl text-xs font-semibold flex items-center justify-center gap-1.5 border transition cursor-pointer ${
+                    onClick={() => patchPlacement({ edge: dir })}
+                    className={`py-2 px-2.5 rounded-xl text-xs font-semibold flex items-center justify-center gap-1.5 border transition cursor-pointer ${
                       active
                         ? "bg-blue-600 text-white border-blue-600 shadow-sm"
                         : "bg-white text-slate-600 border-slate-200 hover:bg-slate-50"
                     }`}
                   >
                     <Icon className="w-3.5 h-3.5" />
-                    {label}
+                    {t.layout.dirLabels[dir]}
                   </button>
                 );
               })}
@@ -232,7 +369,7 @@ export const DisplayLayoutEditor: React.FC<DisplayLayoutEditorProps> = ({
 
             <div className="pt-2">
               <div className="flex justify-between text-xs text-slate-600 mb-1">
-                <span>Edge Alignment Offset</span>
+                <span>{t.layout.offsetLabel}</span>
                 <span className="font-mono-code">
                   {Math.round(currentPlacement.offset_ratio * 100)}%
                 </span>
@@ -243,7 +380,7 @@ export const DisplayLayoutEditor: React.FC<DisplayLayoutEditorProps> = ({
                 max={40}
                 value={Math.round(currentPlacement.offset_ratio * 100)}
                 onChange={(e) =>
-                  setPlacement(currentPlacement.edge, Number(e.target.value) / 100)
+                  patchPlacement({ offset_ratio: Number(e.target.value) / 100 })
                 }
                 className="w-full accent-blue-600"
               />
@@ -254,11 +391,9 @@ export const DisplayLayoutEditor: React.FC<DisplayLayoutEditorProps> = ({
             <div className="flex items-center justify-between">
               <div>
                 <div className="text-xs font-semibold text-slate-800">
-                  Seamless Edge Switching
+                  {t.layout.seamlessTitle}
                 </div>
-                <div className="text-[11px] text-slate-500">
-                  Glide mouse across the configured edge to control the other PC
-                </div>
+                <div className="text-[11px] text-slate-500">{t.layout.seamlessDesc}</div>
               </div>
               <input
                 type="checkbox"
@@ -270,7 +405,7 @@ export const DisplayLayoutEditor: React.FC<DisplayLayoutEditorProps> = ({
 
             <div>
               <div className="flex justify-between text-xs text-slate-600 mb-1">
-                <span>Edge Resistance Delay (prevents accidental crosses)</span>
+                <span>{t.layout.delayLabel}</span>
                 <span className="font-mono-code">{config.edge_switch.edge_delay_ms} ms</span>
               </div>
               <input
@@ -288,7 +423,7 @@ export const DisplayLayoutEditor: React.FC<DisplayLayoutEditorProps> = ({
 
             <div>
               <div className="flex justify-between text-xs text-slate-600 mb-1">
-                <span>Corner Dead-Zone (protects window close buttons)</span>
+                <span>{t.layout.cornerGuardLabel}</span>
                 <span className="font-mono-code">{config.edge_switch.corner_guard_px} px</span>
               </div>
               <input
@@ -308,11 +443,11 @@ export const DisplayLayoutEditor: React.FC<DisplayLayoutEditorProps> = ({
 
         <div className="mt-5 p-3.5 rounded-xl bg-blue-50/70 border border-blue-200/60 flex items-center justify-between text-xs text-blue-900">
           <span>
-            <strong>Emergency Cursor Return:</strong> Press{" "}
+            <strong>{t.layout.emergencyPrefix}</strong>{" "}
             <kbd className="px-1.5 py-0.5 rounded bg-white border border-blue-200 font-mono-code text-[11px]">
               {profile.os === "macos" ? "⌘ + ⌥ + Esc" : "Ctrl + Alt + Esc"}
             </kbd>{" "}
-            anytime to immediately reclaim your mouse & keyboard locally.
+            {t.layout.emergencySuffix}
           </span>
         </div>
       </section>
@@ -320,40 +455,130 @@ export const DisplayLayoutEditor: React.FC<DisplayLayoutEditorProps> = ({
   );
 };
 
+/**
+ * Draws a proportional mini layout of a computer's physical monitors so the user
+ * can click directly on Primary vs Sub monitor right inside the spatial canvas.
+ */
+const MiniMonitorCluster: React.FC<{
+  displays: DisplayInfo[];
+  selectedId: number | null;
+  inverted?: boolean;
+  onSelect: (id: number) => void;
+}> = ({ displays, selectedId, inverted, onSelect }) => {
+  const minX = Math.min(...displays.map((d) => d.x));
+  const minY = Math.min(...displays.map((d) => d.y));
+  const maxX = Math.max(...displays.map((d) => d.x + d.width));
+  const maxY = Math.max(...displays.map((d) => d.y + d.height));
+  const totalW = Math.max(1, maxX - minX);
+  const totalH = Math.max(1, maxY - minY);
+
+  const boxW = 148;
+  const boxH = 54;
+  const scale = Math.min(boxW / totalW, boxH / totalH);
+  const renderedW = totalW * scale;
+  const renderedH = totalH * scale;
+  const offsetX = (boxW - renderedW) / 2;
+  const offsetY = (boxH - renderedH) / 2;
+
+  return (
+    <div
+      className="relative shrink-0"
+      style={{ width: `${boxW}px`, height: `${boxH}px` }}
+      onClick={(e) => e.stopPropagation()}
+    >
+      {displays.map((d, idx) => {
+        const isSelected = selectedId === d.id;
+        const left = offsetX + (d.x - minX) * scale;
+        const top = offsetY + (d.y - minY) * scale;
+        const width = Math.max(22, d.width * scale - 2);
+        const height = Math.max(16, d.height * scale - 2);
+        return (
+          <button
+            key={d.id}
+            type="button"
+            title={`${d.name} (${d.width}×${d.height})`}
+            onClick={() => onSelect(d.id)}
+            style={{ left, top, width, height }}
+            className={`absolute rounded-md text-[9px] font-bold flex items-center justify-center gap-0.5 transition cursor-pointer border ${
+              inverted
+                ? isSelected
+                  ? "bg-white text-blue-700 border-white shadow"
+                  : "bg-white/20 text-white border-white/40 hover:bg-white/30"
+                : isSelected
+                ? "bg-blue-600 text-white border-blue-600 shadow-sm"
+                : "bg-slate-100 text-slate-600 border-slate-300 hover:border-blue-400"
+            }`}
+          >
+            <span>{idx + 1}</span>
+            {d.is_primary && <span className="text-[8px]">★</span>}
+            {isSelected && <Check className="w-2.5 h-2.5" />}
+          </button>
+        );
+      })}
+    </div>
+  );
+};
+
 const EdgeSlot: React.FC<{
   dir: EdgeDirection;
+  dirLabel: string;
   active: boolean;
   peerName: string;
   peerOs: string;
+  peerDisplays: DisplayInfo[];
+  selectedTargetId: number | null;
+  t: Translations;
   onSelect: () => void;
-}> = ({ dir, active, peerName, peerOs, onSelect }) => {
+  onSelectPeerMonitor: (id: number) => void;
+}> = ({
+  dirLabel,
+  active,
+  peerName,
+  peerOs,
+  peerDisplays,
+  selectedTargetId,
+  t,
+  onSelect,
+  onSelectPeerMonitor,
+}) => {
   if (active) {
     return (
-      <button
+      <div
         onClick={onSelect}
-        className="w-40 h-24 rounded-2xl bg-white border-2 border-blue-500 shadow-md flex flex-col items-center justify-center p-2.5 cursor-pointer transition hover:scale-[1.02]"
+        className="w-48 min-h-24 rounded-2xl bg-white border-2 border-blue-500 shadow-md flex flex-col items-center justify-center p-2.5 gap-1 cursor-pointer transition hover:scale-[1.01]"
       >
-        {peerOs === "macos" ? (
-          <Laptop className="w-5 h-5 text-blue-600 mb-1" />
+        <div className="flex items-center gap-1.5">
+          {peerOs === "macos" ? (
+            <Laptop className="w-4 h-4 text-blue-600 shrink-0" />
+          ) : (
+            <Monitor className="w-4 h-4 text-blue-600 shrink-0" />
+          )}
+          <span className="text-xs font-semibold text-slate-900 truncate max-w-[130px]">
+            {peerName}
+          </span>
+        </div>
+
+        {peerDisplays.length > 1 ? (
+          <MiniMonitorCluster
+            displays={peerDisplays}
+            selectedId={selectedTargetId}
+            onSelect={onSelectPeerMonitor}
+          />
         ) : (
-          <Monitor className="w-5 h-5 text-blue-600 mb-1" />
+          <span className="text-[10px] text-blue-600 font-medium">
+            {t.layout.snapped(dirLabel)}
+          </span>
         )}
-        <span className="text-xs font-semibold text-slate-900 truncate max-w-full">
-          {peerName}
-        </span>
-        <span className="text-[10px] text-blue-600 font-medium capitalize">
-          Snapped {dir}
-        </span>
-      </button>
+      </div>
     );
   }
 
   return (
     <button
       onClick={onSelect}
-      className="w-36 h-20 rounded-2xl border-2 border-dashed border-slate-300/90 hover:border-blue-400 hover:bg-blue-50/50 text-slate-400 hover:text-blue-600 flex flex-col items-center justify-center text-xs font-medium transition cursor-pointer"
+      className="w-40 h-20 rounded-2xl border-2 border-dashed border-slate-300/90 hover:border-blue-400 hover:bg-blue-50/50 text-slate-400 hover:text-blue-600 flex flex-col items-center justify-center text-xs font-medium transition cursor-pointer"
     >
-      <span className="capitalize">Place {dir}</span>
+      <span>{t.layout.placeHere(dirLabel)}</span>
     </button>
   );
 };

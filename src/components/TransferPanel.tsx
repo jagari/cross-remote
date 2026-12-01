@@ -10,6 +10,7 @@ import {
   XCircle,
 } from "lucide-react";
 import { formatBytes, isTauriRuntime } from "../api";
+import type { Translations } from "../i18n";
 import type { ClipboardHistoryItem, SessionSnapshot, TransferItem } from "../types";
 
 interface TransferPanelProps {
@@ -17,6 +18,7 @@ interface TransferPanelProps {
   downloadDir: string;
   clipboardHistory: ClipboardHistoryItem[];
   transfers: TransferItem[];
+  t: Translations;
   onSendFile: (path: string) => Promise<void>;
 }
 
@@ -25,6 +27,7 @@ export const TransferPanel: React.FC<TransferPanelProps> = ({
   downloadDir,
   clipboardHistory,
   transfers,
+  t,
   onSendFile,
 }) => {
   const handlePickFile = async () => {
@@ -32,7 +35,7 @@ export const TransferPanel: React.FC<TransferPanelProps> = ({
     const selected = await open({
       multiple: true,
       directory: false,
-      title: "Select file(s) to send to connected computer",
+      title: t.transfers.sendFiles,
     });
     if (!selected) return;
     const paths = Array.isArray(selected) ? selected : [selected];
@@ -45,11 +48,9 @@ export const TransferPanel: React.FC<TransferPanelProps> = ({
     <div className="space-y-6 max-w-5xl mx-auto">
       <div>
         <h2 className="text-2xl font-semibold tracking-tight text-slate-900">
-          Clipboard & File Transfer
+          {t.transfers.title}
         </h2>
-        <p className="text-sm text-slate-500 mt-1">
-          Text and images copied on either computer sync automatically. Send any file with SHA-256 verification.
-        </p>
+        <p className="text-sm text-slate-500 mt-1">{t.transfers.subtitle}</p>
       </div>
 
       <div className="grid grid-cols-1 lg:grid-cols-2 gap-5">
@@ -57,9 +58,11 @@ export const TransferPanel: React.FC<TransferPanelProps> = ({
         <section className="apple-card p-5 flex flex-col gap-4">
           <div className="flex items-center justify-between">
             <div>
-              <h3 className="text-sm font-semibold text-slate-900">Direct File Transfer</h3>
+              <h3 className="text-sm font-semibold text-slate-900">
+                {t.transfers.directFileTitle}
+              </h3>
               <p className="text-xs text-slate-500 mt-0.5 truncate max-w-xs">
-                Received files save to <span className="font-mono-code">{downloadDir}</span>
+                {t.transfers.savedTo} <span className="font-mono-code">{downloadDir}</span>
               </p>
             </div>
             <button
@@ -68,7 +71,7 @@ export const TransferPanel: React.FC<TransferPanelProps> = ({
               className="px-3.5 py-2 rounded-xl bg-blue-600 hover:bg-blue-700 disabled:opacity-40 text-white text-xs font-semibold flex items-center gap-1.5 transition cursor-pointer"
             >
               <FileUp className="w-3.5 h-3.5" />
-              Send Files
+              {t.transfers.sendFiles}
             </button>
           </div>
 
@@ -76,9 +79,9 @@ export const TransferPanel: React.FC<TransferPanelProps> = ({
             <div className="rounded-xl border border-dashed border-slate-200 bg-slate-50/70 py-10 px-4 text-center">
               <FileUp className="w-6 h-6 text-slate-400 mx-auto mb-2" />
               <p className="text-xs font-medium text-slate-700">
-                {session.connected
-                  ? `Ready to send files to ${session.peer?.name}`
-                  : "Connect a device to transfer files at full LAN / USB speed"}
+                {session.connected && session.peer
+                  ? t.transfers.readyToSend(session.peer.name)
+                  : t.transfers.connectToSend}
               </p>
             </div>
           ) : (
@@ -129,9 +132,7 @@ export const TransferPanel: React.FC<TransferPanelProps> = ({
                         style={{ width: `${pct}%` }}
                       />
                     </div>
-                    {tr.error && (
-                      <p className="text-[11px] text-red-600">{tr.error}</p>
-                    )}
+                    {tr.error && <p className="text-[11px] text-red-600">{tr.error}</p>}
                   </div>
                 );
               })}
@@ -144,14 +145,12 @@ export const TransferPanel: React.FC<TransferPanelProps> = ({
           <div className="flex items-center justify-between">
             <div>
               <h3 className="text-sm font-semibold text-slate-900">
-                Universal Clipboard Feed
+                {t.transfers.clipboardTitle}
               </h3>
-              <p className="text-xs text-slate-500 mt-0.5">
-                Live encrypted text & screenshot sync across macOS and Windows
-              </p>
+              <p className="text-xs text-slate-500 mt-0.5">{t.transfers.clipboardDesc}</p>
             </div>
             <span className="text-[11px] font-medium px-2.5 py-1 rounded-full bg-emerald-50 text-emerald-700 border border-emerald-200">
-              Auto-Sync On
+              {t.transfers.autoSyncOn}
             </span>
           </div>
 
@@ -159,7 +158,7 @@ export const TransferPanel: React.FC<TransferPanelProps> = ({
             <div className="rounded-xl border border-dashed border-slate-200 bg-slate-50/70 py-10 px-4 text-center">
               <ClipboardCopy className="w-6 h-6 text-slate-400 mx-auto mb-2" />
               <p className="text-xs font-medium text-slate-700">
-                Copy text or an image on either computer to see it appear here.
+                {t.transfers.clipboardEmpty}
               </p>
             </div>
           ) : (
@@ -178,7 +177,7 @@ export const TransferPanel: React.FC<TransferPanelProps> = ({
                             : "bg-emerald-100 text-emerald-700"
                         }`}
                       >
-                        {item.direction === "sent" ? "Sent" : "Received"}
+                        {item.direction === "sent" ? t.transfers.sent : t.transfers.received}
                       </span>
                       <span className="text-[10px] text-slate-400 font-mono-code">
                         {new Date(item.timestamp_ms).toLocaleTimeString()}
@@ -195,7 +194,7 @@ export const TransferPanel: React.FC<TransferPanelProps> = ({
                     <button
                       onClick={() => navigator.clipboard?.writeText(item.preview)}
                       className="text-slate-400 hover:text-slate-700 p-1 cursor-pointer shrink-0"
-                      title="Copy again"
+                      title={t.transfers.copyAgain}
                     >
                       <ClipboardCopy className="w-3.5 h-3.5" />
                     </button>

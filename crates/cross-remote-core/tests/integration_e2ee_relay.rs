@@ -58,6 +58,7 @@ async fn smart_connector_prioritizes_wired_and_completes_e2ee_session() {
     let sent = Message::EnterScreen {
         from_edge: EdgeDirection::Right,
         edge_pos_norm: 0.42,
+        target_display_id: Some(0),
     };
     write_encrypted_message(&mut client_conn.stream, &mut client_conn.cipher, &sent)
         .await

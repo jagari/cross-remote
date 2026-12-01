@@ -2,6 +2,7 @@ import React, { useState } from "react";
 import {
   CheckCircle2,
   ExternalLink,
+  Globe,
   Keyboard,
   Network,
   RefreshCw,
@@ -9,11 +10,13 @@ import {
   ShieldCheck,
   Trash2,
 } from "lucide-react";
-import type { AppConfig, PermissionStatus } from "../types";
+import type { Translations } from "../i18n";
+import type { AppConfig, LanguagePref, PermissionStatus } from "../types";
 
 interface SettingsPanelProps {
   config: AppConfig;
   permissions: PermissionStatus;
+  t: Translations;
   onUpdateConfig: (cfg: AppConfig) => Promise<void>;
   onUntrustPeer: (deviceId: string) => Promise<void>;
   onRefreshPermissions: () => Promise<void>;
@@ -23,6 +26,7 @@ interface SettingsPanelProps {
 export const SettingsPanel: React.FC<SettingsPanelProps> = ({
   config,
   permissions,
+  t,
   onUpdateConfig,
   onUntrustPeer,
   onRefreshPermissions,
@@ -42,16 +46,54 @@ export const SettingsPanel: React.FC<SettingsPanelProps> = ({
     setTimeout(() => setSavedNotice(false), 1800);
   };
 
+  const langOptions: { id: LanguagePref; label: string }[] = [
+    { id: "auto", label: t.settings.langAuto },
+    { id: "ko", label: t.settings.langKo },
+    { id: "en", label: t.settings.langEn },
+  ];
+
   return (
     <div className="space-y-6 max-w-4xl mx-auto">
       <div>
         <h2 className="text-2xl font-semibold tracking-tight text-slate-900">
-          Settings & Permissions
+          {t.settings.title}
         </h2>
-        <p className="text-sm text-slate-500 mt-1">
-          Configure OS permissions, Mac ↔ Windows smart keyboard mapping, wired priority, and trusted devices.
-        </p>
+        <p className="text-sm text-slate-500 mt-1">{t.settings.subtitle}</p>
       </div>
+
+      {/* Language Selector Card */}
+      <section className="apple-card p-5 flex flex-wrap items-center justify-between gap-4">
+        <div className="flex items-center gap-3">
+          <div className="w-9 h-9 rounded-xl bg-blue-50 text-blue-600 flex items-center justify-center">
+            <Globe className="w-4 h-4" />
+          </div>
+          <div>
+            <h3 className="text-sm font-semibold text-slate-900">
+              {t.settings.languageTitle}
+            </h3>
+            <p className="text-xs text-slate-500">{t.settings.languageDesc}</p>
+          </div>
+        </div>
+
+        <div className="inline-flex rounded-xl bg-slate-100 p-1 gap-1">
+          {langOptions.map((opt) => {
+            const active = (config.language ?? "auto") === opt.id;
+            return (
+              <button
+                key={opt.id}
+                onClick={() => onUpdateConfig({ ...config, language: opt.id })}
+                className={`px-3.5 py-1.5 rounded-lg text-xs font-semibold transition cursor-pointer ${
+                  active
+                    ? "bg-white text-slate-900 shadow-sm"
+                    : "text-slate-600 hover:text-slate-900"
+                }`}
+              >
+                {opt.label}
+              </button>
+            );
+          })}
+        </div>
+      </section>
 
       {/* Permissions Diagnostic Card */}
       <section className="apple-card p-5 space-y-4">
@@ -59,7 +101,7 @@ export const SettingsPanel: React.FC<SettingsPanelProps> = ({
           <div className="flex items-center gap-2">
             <ShieldCheck className="w-4 h-4 text-blue-600" />
             <h3 className="text-sm font-semibold text-slate-900">
-              System Permissions ({permissions.platform === "macos" ? "macOS" : "Windows"})
+              {t.settings.permissionsTitle} ({permissions.platform === "macos" ? "macOS" : "Windows"})
             </h3>
           </div>
           <button
@@ -67,7 +109,7 @@ export const SettingsPanel: React.FC<SettingsPanelProps> = ({
             className="text-xs font-medium text-slate-600 hover:text-slate-900 flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg border border-slate-200 cursor-pointer"
           >
             <RefreshCw className="w-3.5 h-3.5" />
-            Recheck
+            {t.settings.recheck}
           </button>
         </div>
 
@@ -75,14 +117,20 @@ export const SettingsPanel: React.FC<SettingsPanelProps> = ({
 
         <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
           <PermissionRow
-            title="Accessibility (Mouse & Keyboard Control)"
+            title={t.settings.accessibilityTitle}
             granted={permissions.accessibility_granted}
+            grantedLabel={t.settings.granted}
+            requiredLabel={t.settings.actionRequired}
+            openLabel={t.settings.openSettings}
             showOpen={permissions.platform === "macos"}
             onOpen={() => onOpenPermissionSettings("accessibility")}
           />
           <PermissionRow
-            title="Screen Recording (Remote Desktop Streaming)"
+            title={t.settings.screenRecordingTitle}
             granted={permissions.screen_recording_granted}
+            grantedLabel={t.settings.granted}
+            requiredLabel={t.settings.actionRequired}
+            openLabel={t.settings.openSettings}
             showOpen={permissions.platform === "macos"}
             onOpen={() => onOpenPermissionSettings("screen_recording")}
           />
@@ -93,14 +141,12 @@ export const SettingsPanel: React.FC<SettingsPanelProps> = ({
       <section className="apple-card p-5 space-y-4">
         <div className="flex items-center gap-2">
           <Keyboard className="w-4 h-4 text-blue-600" />
-          <h3 className="text-sm font-semibold text-slate-900">
-            Keyboard, Clipboard & Link Behavior
-          </h3>
+          <h3 className="text-sm font-semibold text-slate-900">{t.settings.behaviorTitle}</h3>
         </div>
 
         <ToggleRow
-          title="Smart macOS ⌘ Command ↔ Windows Ctrl Swap"
-          description="Automatically map ⌘C / ⌘V / ⌘Z on Mac to Ctrl+C / Ctrl+V / Ctrl+Z on Windows (and vice versa)."
+          title={t.settings.smartKeymapTitle}
+          description={t.settings.smartKeymapDesc}
           checked={config.smart_keymap.swap_cmd_ctrl_across_os}
           onChange={(v) =>
             onUpdateConfig({
@@ -111,22 +157,22 @@ export const SettingsPanel: React.FC<SettingsPanelProps> = ({
         />
 
         <ToggleRow
-          title="Prioritize Wired Connections (USB-C / Thunderbolt / Ethernet)"
-          description="Automatically choose direct wired routes over Wi-Fi whenever a cable is plugged in."
+          title={t.settings.preferWiredTitle}
+          description={t.settings.preferWiredDesc}
           checked={config.prefer_wired}
           onChange={(v) => onUpdateConfig({ ...config, prefer_wired: v })}
         />
 
         <ToggleRow
-          title="Universal Clipboard Synchronization"
-          description="Automatically sync copied text and images between connected computers."
+          title={t.settings.clipboardSyncTitle}
+          description={t.settings.clipboardSyncDesc}
           checked={config.clipboard_sync_enabled}
           onChange={(v) => onUpdateConfig({ ...config, clipboard_sync_enabled: v })}
         />
 
         <ToggleRow
-          title="Auto-Reconnect Trusted Devices"
-          description="Reconnect seamlessly without prompts whenever a previously paired device comes online."
+          title={t.settings.autoReconnectTitle}
+          description={t.settings.autoReconnectDesc}
           checked={config.auto_reconnect}
           onChange={(v) => onUpdateConfig({ ...config, auto_reconnect: v })}
         />
@@ -136,12 +182,14 @@ export const SettingsPanel: React.FC<SettingsPanelProps> = ({
       <section className="apple-card p-5 space-y-4">
         <div className="flex items-center gap-2">
           <Network className="w-4 h-4 text-blue-600" />
-          <h3 className="text-sm font-semibold text-slate-900">Device Identity & Relay Server</h3>
+          <h3 className="text-sm font-semibold text-slate-900">{t.settings.identityTitle}</h3>
         </div>
 
         <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
           <div>
-            <label className="text-xs font-medium text-slate-700">Device Display Name</label>
+            <label className="text-xs font-medium text-slate-700">
+              {t.settings.deviceNameLabel}
+            </label>
             <input
               type="text"
               value={deviceName}
@@ -151,7 +199,7 @@ export const SettingsPanel: React.FC<SettingsPanelProps> = ({
           </div>
           <div>
             <label className="text-xs font-medium text-slate-700">
-              Default Relay Server (host:port)
+              {t.settings.relayServerLabel}
             </label>
             <input
               type="text"
@@ -164,13 +212,13 @@ export const SettingsPanel: React.FC<SettingsPanelProps> = ({
 
         <div className="flex items-center justify-end gap-3">
           {savedNotice && (
-            <span className="text-xs text-emerald-600 font-medium">Saved!</span>
+            <span className="text-xs text-emerald-600 font-medium">{t.settings.saved}</span>
           )}
           <button
             onClick={saveGeneral}
             className="px-4 py-2 rounded-xl bg-slate-900 hover:bg-slate-800 text-white text-xs font-semibold transition cursor-pointer"
           >
-            Save Changes
+            {t.settings.saveChanges}
           </button>
         </div>
       </section>
@@ -178,12 +226,10 @@ export const SettingsPanel: React.FC<SettingsPanelProps> = ({
       {/* Trusted Devices */}
       <section className="apple-card p-5 space-y-3">
         <h3 className="text-sm font-semibold text-slate-900">
-          Trusted Devices ({config.trusted_peers.length})
+          {t.settings.trustedTitle(config.trusted_peers.length)}
         </h3>
         {config.trusted_peers.length === 0 ? (
-          <p className="text-xs text-slate-500">
-            No trusted devices yet. Pair with a computer once to enable instant zero-click connections.
-          </p>
+          <p className="text-xs text-slate-500">{t.settings.trustedEmpty}</p>
         ) : (
           <div className="space-y-2">
             {config.trusted_peers.map((tp) => (
@@ -205,7 +251,7 @@ export const SettingsPanel: React.FC<SettingsPanelProps> = ({
                 <button
                   onClick={() => onUntrustPeer(tp.device_id)}
                   className="text-slate-400 hover:text-red-600 p-1.5 rounded-lg hover:bg-red-50 transition cursor-pointer"
-                  title="Remove trust"
+                  title={t.settings.removeTrust}
                 >
                   <Trash2 className="w-4 h-4" />
                 </button>
@@ -221,9 +267,12 @@ export const SettingsPanel: React.FC<SettingsPanelProps> = ({
 const PermissionRow: React.FC<{
   title: string;
   granted: boolean;
+  grantedLabel: string;
+  requiredLabel: string;
+  openLabel: string;
   showOpen: boolean;
   onOpen: () => void;
-}> = ({ title, granted, showOpen, onOpen }) => (
+}> = ({ title, granted, grantedLabel, requiredLabel, openLabel, showOpen, onOpen }) => (
   <div
     className={`p-3.5 rounded-xl border flex items-center justify-between gap-2 ${
       granted
@@ -240,7 +289,7 @@ const PermissionRow: React.FC<{
       <div>
         <div className="text-xs font-semibold text-slate-800">{title}</div>
         <div className={`text-[11px] ${granted ? "text-emerald-700" : "text-amber-700"}`}>
-          {granted ? "Granted" : "Action required"}
+          {granted ? grantedLabel : requiredLabel}
         </div>
       </div>
     </div>
@@ -249,7 +298,7 @@ const PermissionRow: React.FC<{
         onClick={onOpen}
         className="px-2.5 py-1.5 rounded-lg bg-white border border-amber-300 text-amber-800 hover:bg-amber-100 text-[11px] font-semibold flex items-center gap-1 cursor-pointer shrink-0"
       >
-        Open Settings
+        {openLabel}
         <ExternalLink className="w-3 h-3" />
       </button>
     )}

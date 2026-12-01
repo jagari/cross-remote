@@ -76,10 +76,14 @@ export interface EdgeSwitchConfig {
   locked: boolean;
 }
 
+export type LanguagePref = "auto" | "ko" | "en";
+
 export interface PeerPlacement {
   peer_device_id: string;
   edge: EdgeDirection;
   offset_ratio: number;
+  local_display_id?: number | null;
+  target_display_id?: number | null;
 }
 
 export interface TrustedPeer {
@@ -102,6 +106,7 @@ export interface RemoteVideoConfig {
 export interface AppConfig {
   device_id: string;
   device_name: string;
+  language: LanguagePref;
   secret_key_b64: string;
   control_port: number;
   discovery_port: number;

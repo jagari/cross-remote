@@ -8,11 +8,14 @@ import { RemoteDesktopView } from "./components/RemoteDesktopView";
 import { Sidebar } from "./components/Sidebar";
 import { SettingsPanel } from "./components/SettingsPanel";
 import { TransferPanel } from "./components/TransferPanel";
+import { useTranslations } from "./i18n";
 import type {
   AppConfig,
   ClipboardHistoryItem,
+  DeviceProfile,
   DiscoveredPeer,
   EdgeDirection,
+  LanguagePref,
   LocalStatus,
   NavTab,
   OutboundPinEvent,
@@ -56,6 +59,7 @@ const FALLBACK_STATUS: LocalStatus = {
   config: {
     device_id: "preview-mac",
     device_name: "MacBook Pro",
+    language: "auto",
     secret_key_b64: "",
     control_port: 24800,
     discovery_port: 24801,
@@ -67,7 +71,15 @@ const FALLBACK_STATUS: LocalStatus = {
     download_dir: "~/Downloads/CrossRemote",
     smart_keymap: { swap_cmd_ctrl_across_os: true },
     edge_switch: { enabled: true, edge_delay_ms: 80, corner_guard_px: 36, locked: false },
-    placements: [{ peer_device_id: "demo-win", edge: "right", offset_ratio: 0 }],
+    placements: [
+      {
+        peer_device_id: "demo-win",
+        edge: "right",
+        offset_ratio: 0,
+        local_display_id: null,
+        target_display_id: null,
+      },
+    ],
     trusted_peers: [],
     remote_video: {
       display_index: 0,
@@ -104,6 +116,8 @@ export function App() {
   const [inboundPairing, setInboundPairing] = useState<PairingPrompt | null>(null);
   const [outboundPin, setOutboundPin] = useState<OutboundPinEvent | null>(null);
 
+  const { t, lang } = useTranslations(status.config.language);
+
   const showError = (err: unknown) => {
     const msg = typeof err === "string" ? err : err instanceof Error ? err.message : String(err);
     setErrorBanner(msg);
@@ -127,6 +141,12 @@ export function App() {
           setInboundPairing(null);
         }
         setStatus((prev) => ({ ...prev, session }));
+      }),
+      api.listenEvent<AppConfig>("config-updated", (config) => {
+        setStatus((prev) => ({ ...prev, config }));
+      }),
+      api.listenEvent<DeviceProfile>("profile-updated", (profile) => {
+        setStatus((prev) => ({ ...prev, profile }));
       }),
       api.listenEvent<PairingPrompt>("pairing-request", (prompt) => {
         setInboundPairing(prompt);
@@ -214,6 +234,10 @@ export function App() {
     }
   };
 
+  const handleQuickToggleLanguage = (next: LanguagePref) => {
+    handleUpdateConfig({ ...status.config, language: next });
+  };
+
   const handleUntrustPeer = async (deviceId: string) => {
     try {
       const saved = await api.untrustPeer(deviceId);
@@ -236,9 +260,9 @@ export function App() {
     }
   };
 
-  const handleForceSwitch = async (edge: EdgeDirection) => {
+  const handleForceSwitch = async (edge: EdgeDirection, targetDisplayId?: number | null) => {
     try {
-      await api.forceSwitchToPeer(edge);
+      await api.forceSwitchToPeer(edge, targetDisplayId);
     } catch (err) {
       showError(err);
     }
@@ -301,6 +325,9 @@ export function App() {
         session={status.session}
         peerCount={status.discovered_peers.length}
         permissions={status.permissions}
+        t={t}
+        lang={lang}
+        onQuickToggleLanguage={handleQuickToggleLanguage}
       />
 
       <main className="flex-1 flex flex-col min-w-0 overflow-hidden">
@@ -328,6 +355,7 @@ export function App() {
               config={status.config}
               session={status.session}
               busy={busy}
+              t={t}
               onConnectPeer={handleConnectPeer}
               onConnectManualIp={handleConnectManualIp}
               onConnectRelay={handleConnectRelay}
@@ -343,6 +371,7 @@ export function App() {
               profile={status.profile}
               config={status.config}
               session={status.session}
+              t={t}
               onUpdateConfig={handleUpdateConfig}
               onForceSwitch={handleForceSwitch}
             />
@@ -352,6 +381,7 @@ export function App() {
             <RemoteDesktopView
               session={status.session}
               videoConfig={status.config.remote_video}
+              t={t}
               onStart={handleStartRemote}
               onUpdateVideo={handleUpdateRemoteVideo}
               onStop={handleStopRemote}
@@ -365,6 +395,7 @@ export function App() {
               downloadDir={status.config.download_dir}
               clipboardHistory={status.clipboard_history}
               transfers={status.transfers}
+              t={t}
               onSendFile={handleSendFile}
             />
           )}
@@ -373,6 +404,7 @@ export function App() {
             <SettingsPanel
               config={status.config}
               permissions={status.permissions}
+              t={t}
               onUpdateConfig={handleUpdateConfig}
               onUntrustPeer={handleUntrustPeer}
               onRefreshPermissions={handleRefreshPermissions}
@@ -385,6 +417,7 @@ export function App() {
       <PairingModal
         inbound={inboundPairing}
         outbound={outboundPin}
+        t={t}
         onRespond={handleRespondPairing}
         onDismissOutbound={() => setOutboundPin(null)}
       />

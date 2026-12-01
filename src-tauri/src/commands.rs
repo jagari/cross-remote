@@ -82,8 +82,34 @@ pub async fn respond_pairing(
 pub async fn force_switch_to_peer(
     engine: State<'_, Arc<EngineState>>,
     edge: EdgeDirection,
+    target_display_id: Option<u32>,
 ) -> Result<(), String> {
-    engine.hand_off_cursor_to_peer(edge, 0.5).await;
+    let resolved_target = if target_display_id.is_some() {
+        target_display_id
+    } else {
+        let peer_id = engine
+            .session_snapshot
+            .read()
+            .await
+            .peer
+            .as_ref()
+            .map(|p| p.device_id.clone());
+        if let Some(pid) = peer_id {
+            engine
+                .config
+                .read()
+                .await
+                .placements
+                .iter()
+                .find(|p| p.peer_device_id == pid)
+                .and_then(|p| p.target_display_id)
+        } else {
+            None
+        }
+    };
+    engine
+        .hand_off_cursor_to_peer(edge, 0.5, resolved_target)
+        .await;
     Ok(())
 }
 

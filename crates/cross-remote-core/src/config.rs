@@ -23,10 +23,16 @@ pub struct TrustedPeer {
     pub last_known_ips: Vec<String>,
 }
 
+fn default_language() -> String {
+    "auto".to_string()
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AppConfig {
     pub device_id: String,
     pub device_name: String,
+    #[serde(default = "default_language")]
+    pub language: String,
     pub secret_key_b64: String,
     pub control_port: u16,
     pub discovery_port: u16,
@@ -73,6 +79,7 @@ impl AppConfig {
         Self {
             device_id: Uuid::new_v4().to_string(),
             device_name: host,
+            language: default_language(),
             secret_key_b64: keypair.secret_key_b64(),
             control_port: DEFAULT_CONTROL_PORT,
             discovery_port: DEFAULT_DISCOVERY_PORT,

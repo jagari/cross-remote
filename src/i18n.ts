@@ -1,0 +1,533 @@
+import type { LanguagePref, LinkTransport } from "./types";
+
+export type ResolvedLang = "ko" | "en";
+
+export function resolveLanguage(pref?: string): ResolvedLang {
+  if (pref === "ko") return "ko";
+  if (pref === "en") return "en";
+  if (typeof navigator !== "undefined" && navigator.language.toLowerCase().startsWith("ko")) {
+    return "ko";
+  }
+  return "en";
+}
+
+export interface Translations {
+  nav: {
+    subtitle: string;
+    devices: string;
+    layout: string;
+    remote: string;
+    transfers: string;
+    settings: string;
+    permissionsNeeded: string;
+    permissionsNeededDesc: string;
+    standby: string;
+    listeningNearby: string;
+  };
+  transport: Record<LinkTransport, string>;
+  devices: {
+    title: string;
+    subtitle: string;
+    wiredTag: string;
+    wirelessTag: string;
+    measuring: string;
+    displaysCount: (n: number) => string;
+    controllingRemote: string;
+    switchCursorNow: string;
+    remoteDesktop: string;
+    disconnect: string;
+    nearbyTitle: string;
+    scanningHint: string;
+    lookingTitle: string;
+    lookingDesc: string;
+    connectedOpenRemote: string;
+    instantConnect: string;
+    pairConnect: string;
+    trustedTooltip: string;
+    directTitle: string;
+    directDesc: string;
+    directAddrLabel: string;
+    directAddrPlaceholder: string;
+    connect: string;
+    relayRoomLabel: string;
+    relayServerPlaceholder: string;
+    relayCodePlaceholder: string;
+    joinRoom: string;
+    thisComputer: string;
+    port: string;
+    activeInterfaces: string;
+    wiredShort: string;
+    copyAddr: string;
+    relayHostCode: string;
+    copyCode: string;
+    waitingRelay: string;
+    hostOnRelay: string;
+  };
+  layout: {
+    title: string;
+    subtitle: string;
+    syncBadge: string;
+    screenLocked: string;
+    lockToScreen: string;
+    testHandoff: string;
+    thisDevice: string;
+    peerDevice: string;
+    primaryBadge: string;
+    subBadge: string;
+    snapped: (dir: string) => string;
+    placeHere: (dir: string) => string;
+    dirLabels: { left: string; right: string; top: string; bottom: string };
+    peerPositionLabel: string;
+    monitorMappingTitle: string;
+    monitorMappingDesc: string;
+    localMonitorLabel: string;
+    targetMonitorLabel: string;
+    autoPrimary: string;
+    offsetLabel: string;
+    seamlessTitle: string;
+    seamlessDesc: string;
+    delayLabel: string;
+    cornerGuardLabel: string;
+    emergencyPrefix: string;
+    emergencySuffix: string;
+    mirrorSyncNote: string;
+  };
+  remote: {
+    viewerTitle: string;
+    viewerEmptyDesc: string;
+    goToDevices: string;
+    startStream: string;
+    stopStream: string;
+    fastQuality: string;
+    balancedQuality: string;
+    ultraQuality: string;
+    nativeRes: string;
+    fit: string;
+    actual: string;
+    fullscreen: string;
+    keyboardActive: string;
+    readyToStream: (name: string) => string;
+    readyDesc: string;
+    startRemoteBtn: string;
+    waitingFrame: string;
+  };
+  transfers: {
+    title: string;
+    subtitle: string;
+    directFileTitle: string;
+    savedTo: string;
+    sendFiles: string;
+    readyToSend: (name: string) => string;
+    connectToSend: string;
+    clipboardTitle: string;
+    clipboardDesc: string;
+    autoSyncOn: string;
+    clipboardEmpty: string;
+    sent: string;
+    received: string;
+    copyAgain: string;
+  };
+  settings: {
+    title: string;
+    subtitle: string;
+    languageTitle: string;
+    languageDesc: string;
+    langAuto: string;
+    langKo: string;
+    langEn: string;
+    permissionsTitle: string;
+    recheck: string;
+    accessibilityTitle: string;
+    screenRecordingTitle: string;
+    granted: string;
+    actionRequired: string;
+    openSettings: string;
+    behaviorTitle: string;
+    smartKeymapTitle: string;
+    smartKeymapDesc: string;
+    preferWiredTitle: string;
+    preferWiredDesc: string;
+    clipboardSyncTitle: string;
+    clipboardSyncDesc: string;
+    autoReconnectTitle: string;
+    autoReconnectDesc: string;
+    identityTitle: string;
+    deviceNameLabel: string;
+    relayServerLabel: string;
+    saved: string;
+    saveChanges: string;
+    trustedTitle: (n: number) => string;
+    trustedEmpty: string;
+    removeTrust: string;
+  };
+  pairing: {
+    pairNewTitle: string;
+    verifyCodeLabel: string;
+    confirmCodeHint: (name: string) => string;
+    decline: string;
+    trustAndPair: string;
+    waitingApproval: string;
+    acceptOnPeer: (name: string) => string;
+    securityPin: string;
+    trustedAutoHint: string;
+  };
+}
+
+export const DICT: Record<ResolvedLang, Translations> = {
+  ko: {
+    nav: {
+      subtitle: "Mac ↔ Windows 브릿지",
+      devices: "기기 및 연결",
+      layout: "디스플레이 배치",
+      remote: "원격 데스크톱",
+      transfers: "클립보드 및 파일",
+      settings: "설정",
+      permissionsNeeded: "macOS 권한 필요",
+      permissionsNeededDesc: "손쉬운 사용 및 화면 기록 권한을 허용해 주세요.",
+      standby: "대기 중",
+      listeningNearby: "주변 기기 탐색 중",
+    },
+    transport: {
+      usb_direct: "USB / Thunderbolt 직결",
+      ethernet: "유선 이더넷",
+      wifi: "Wi-Fi 무선",
+      vpn: "VPN / 메시 네트워크",
+      relay: "클라우드 릴레이 (E2EE)",
+      unknown: "로컬 네트워크",
+    },
+    devices: {
+      title: "기기 및 연결",
+      subtitle: "유선(USB-C/이더넷) 연결을 무선보다 자동으로 우선 선택하며 종단간 암호화됩니다.",
+      wiredTag: "유선",
+      wirelessTag: "무선",
+      measuring: "측정 중…",
+      displaysCount: (n) => `모니터 ${n}대`,
+      controllingRemote: "상대 화면 제어 중",
+      switchCursorNow: "커서 즉시 넘기기",
+      remoteDesktop: "원격 데스크톱",
+      disconnect: "연결 끊기",
+      nearbyTitle: "주변 기기 (자동 탐색)",
+      scanningHint: "USB-C / Thunderbolt · 이더넷 · Wi-Fi 전체 스캔 중",
+      lookingTitle: "Windows PC 또는 Mac을 찾는 중…",
+      lookingDesc:
+        "같은 Wi-Fi, 유선 랜, 또는 USB-C / Thunderbolt 케이블로 연결된 다른 PC에서 Cross Remote를 실행하면 자동으로 표시됩니다.",
+      connectedOpenRemote: "연결됨 · 원격 화면 열기",
+      instantConnect: "즉시 연결",
+      pairConnect: "페어링 및 연결",
+      trustedTooltip: "신뢰된 기기 — 자동 재연결 지원",
+      directTitle: "직접 IP 및 외부 원격 접속",
+      directDesc: "LAN/USB IP, Tailscale 주소 또는 릴레이 방 코드로 어디서나 접속하세요.",
+      directAddrLabel: "직접 주소 (LAN / USB IP / Tailscale)",
+      directAddrPlaceholder: "예: 192.168.1.42 또는 169.254.10.2:24800",
+      connect: "연결",
+      relayRoomLabel: "원격 릴레이 방 접속 (집 밖 외부망)",
+      relayServerPlaceholder: "릴레이 서버 주소 (예: relay.example.com:24802)",
+      relayCodePlaceholder: "방 코드 입력 (CR-XXXX-XXXX)",
+      joinRoom: "방 입장",
+      thisComputer: "이 컴퓨터",
+      port: "포트",
+      activeInterfaces: "활성 네트워크 인터페이스 (유선 우선)",
+      wiredShort: "유선",
+      copyAddr: "주소 복사",
+      relayHostCode: "원격 릴레이 호스트 코드",
+      copyCode: "코드 복사",
+      waitingRelay: "릴레이 대기 중…",
+      hostOnRelay: "릴레이 대기 켜기",
+    },
+    layout: {
+      title: "유니버설 디스플레이 배치",
+      subtitle:
+        "멀티 모니터 중 연결할 모니터와 방향을 지정하세요. 한쪽에서 바꾸면 상대 PC에도 자동으로 반영됩니다.",
+      syncBadge: "양방향 실시간 동기화",
+      screenLocked: "현재 화면 잠금됨",
+      lockToScreen: "현재 화면에 잠금",
+      testHandoff: "커서 전환 테스트",
+      thisDevice: "이 기기",
+      peerDevice: "상대 기기",
+      primaryBadge: "주 모니터",
+      subBadge: "서브",
+      snapped: (dir) => `${dir} 연결됨`,
+      placeHere: (dir) => `${dir}에 배치`,
+      dirLabels: { left: "왼쪽", right: "오른쪽", top: "위쪽", bottom: "아래쪽" },
+      peerPositionLabel: "이 컴퓨터 기준 상대 화면 위치",
+      monitorMappingTitle: "멀티 모니터 연결 대상 지정",
+      monitorMappingDesc:
+        "상대 PC가 멀티 모니터일 때 주 모니터와 서브 모니터 중 어느 화면으로 자연스럽게 이어질지 선택할 수 있습니다.",
+      localMonitorLabel: "내 컴퓨터 출발 모니터",
+      targetMonitorLabel: "상대 컴퓨터 진입 모니터",
+      autoPrimary: "자동 (주 모니터 우선)",
+      offsetLabel: "경계 높이/위치 미세 오프셋",
+      seamlessTitle: "화면 경계 자동 전환 (Universal Control)",
+      seamlessDesc: "지정한 모니터 경계로 마우스를 밀면 상대 PC로 부드럽게 넘어갑니다.",
+      delayLabel: "경계 저항 지연 (실수로 넘어감 방지)",
+      cornerGuardLabel: "모서리 보호 영역 (창 닫기 버튼 보호)",
+      emergencyPrefix: "긴급 커서 복귀:",
+      emergencySuffix: "를 언제든 누르면 마우스와 키보드 제어권을 즉시 이 컴퓨터로 되찾아옵니다.",
+      mirrorSyncNote:
+        "Mac 또는 Windows 어느 쪽에서 배치나 연결 모니터를 바꿔도 연결된 상대 앱에 거울 대칭으로 즉시 동기화됩니다.",
+    },
+    remote: {
+      viewerTitle: "원격 데스크톱 뷰어",
+      viewerEmptyDesc:
+        "먼저 기기 탭에서 Windows PC 또는 Mac에 연결하면 저지연 암호화 원격 화면을 띄워 제어할 수 있습니다.",
+      goToDevices: "기기 탭으로 이동",
+      startStream: "원격 화면 시작",
+      stopStream: "스트림 중지",
+      fastQuality: "빠름 (45%)",
+      balancedQuality: "균형 (75%)",
+      ultraQuality: "초고화질 (90%)",
+      nativeRes: "원본 해상도",
+      fit: "창 맞춤",
+      actual: "1:1 원본",
+      fullscreen: "전체 화면",
+      keyboardActive: "키보드 입력 활성",
+      readyToStream: (name) => `${name} 원격 화면 준비 완료`,
+      readyDesc: "“원격 화면 시작”을 누르면 실시간 화면 스트리밍과 원격 제어가 시작됩니다.",
+      startRemoteBtn: "원격 데스크톱 시작",
+      waitingFrame: "암호화된 첫 프레임을 기다리는 중…",
+    },
+    transfers: {
+      title: "클립보드 및 파일 전송",
+      subtitle:
+        "어느 컴퓨터에서든 텍스트·이미지를 복사하면 자동 동기화되며, 파일은 SHA-256 무결성 검증과 함께 고속 전송됩니다.",
+      directFileTitle: "직접 파일 전송",
+      savedTo: "수신 폴더:",
+      sendFiles: "파일 보내기",
+      readyToSend: (name) => `${name}으로 파일을 전송할 준비가 되었습니다`,
+      connectToSend: "기기를 연결하면 유선/LAN 최대 속도로 파일을 전송할 수 있습니다",
+      clipboardTitle: "유니버설 클립보드 기록",
+      clipboardDesc: "macOS ↔ Windows 실시간 암호화 텍스트/스크린샷 동기화",
+      autoSyncOn: "자동 동기화 켜짐",
+      clipboardEmpty: "어느 PC에서든 텍스트나 이미지를 복사하면 여기에 실시간 표시됩니다.",
+      sent: "보냄",
+      received: "받음",
+      copyAgain: "다시 복사",
+    },
+    settings: {
+      title: "설정 및 권한",
+      subtitle: "언어, 시스템 권한, Mac ↔ Windows 스마트 키 매핑, 유선 우선 연결 및 신뢰 기기를 관리합니다.",
+      languageTitle: "언어 설정 (Language)",
+      languageDesc: "앱 인터페이스 표시 언어를 선택합니다.",
+      langAuto: "시스템 자동",
+      langKo: "한국어",
+      langEn: "English",
+      permissionsTitle: "시스템 권한 상태",
+      recheck: "다시 확인",
+      accessibilityTitle: "손쉬운 사용 (마우스·키보드 공유)",
+      screenRecordingTitle: "화면 기록 (원격 데스크톱 스트리밍)",
+      granted: "허용됨",
+      actionRequired: "권한 필요",
+      openSettings: "설정 열기",
+      behaviorTitle: "키보드 · 클립보드 · 네트워크 동작",
+      smartKeymapTitle: "스마트 Mac ⌘ Command ↔ Windows Ctrl 자동 변환",
+      smartKeymapDesc:
+        "Mac에서 ⌘C / ⌘V / ⌘Z를 누르면 Windows에서 Ctrl+C / Ctrl+V / Ctrl+Z로 자동 입력됩니다.",
+      preferWiredTitle: "유선 연결 우선 (USB-C / Thunderbolt / 이더넷)",
+      preferWiredDesc: "유선 케이블이 연결되어 있으면 Wi-Fi보다 자동으로 유선 경로를 우선 사용합니다.",
+      clipboardSyncTitle: "유니버설 클립보드 자동 동기화",
+      clipboardSyncDesc: "연결된 두 컴퓨터 간에 복사한 텍스트와 이미지를 실시간 공유합니다.",
+      autoReconnectTitle: "신뢰된 기기 자동 재연결",
+      autoReconnectDesc: "한 번 페어링된 기기가 감지되면 클릭 없이 자동으로 다시 연결합니다.",
+      identityTitle: "기기 이름 및 릴레이 서버",
+      deviceNameLabel: "기기 표시 이름",
+      relayServerLabel: "기본 릴레이 서버 주소 (host:port)",
+      saved: "저장되었습니다!",
+      saveChanges: "변경사항 저장",
+      trustedTitle: (n) => `신뢰된 기기 (${n})`,
+      trustedEmpty: "아직 신뢰된 기기가 없습니다. 한 번만 페어링하면 다음부터 자동 연결됩니다.",
+      removeTrust: "신뢰 해제",
+    },
+    pairing: {
+      pairNewTitle: "새 기기 페어링 요청",
+      verifyCodeLabel: "6자리 보안 코드 확인",
+      confirmCodeHint: (name) => `${name} 화면에 표시된 6자리 코드와 일치하는지 확인하세요.`,
+      decline: "거절",
+      trustAndPair: "신뢰 및 연결",
+      waitingApproval: "상대방 승인 대기 중",
+      acceptOnPeer: (name) => `${name}에서 연결을 수락해 주세요`,
+      securityPin: "보안 PIN 코드",
+      trustedAutoHint: "한 번 신뢰 등록되면 다음부터는 코드 확인 없이 자동 연결됩니다.",
+    },
+  },
+  en: {
+    nav: {
+      subtitle: "Mac ↔ Windows Bridge",
+      devices: "Devices",
+      layout: "Display Layout",
+      remote: "Remote Desktop",
+      transfers: "Clipboard & Files",
+      settings: "Settings",
+      permissionsNeeded: "macOS Permissions Needed",
+      permissionsNeededDesc: "Enable Accessibility & Screen Recording to share input and video.",
+      standby: "Standby",
+      listeningNearby: "Listening for nearby devices",
+    },
+    transport: {
+      usb_direct: "USB / Thunderbolt Direct",
+      ethernet: "Wired Ethernet",
+      wifi: "Wi-Fi",
+      vpn: "VPN / Mesh",
+      relay: "Cloud Relay (E2EE)",
+      unknown: "LAN",
+    },
+    devices: {
+      title: "Devices & Connections",
+      subtitle: "Wired USB/Ethernet links are automatically prioritized over Wi-Fi with E2EE security.",
+      wiredTag: "WIRED",
+      wirelessTag: "WIRELESS",
+      measuring: "measuring…",
+      displaysCount: (n) => `${n} display${n === 1 ? "" : "s"}`,
+      controllingRemote: "Controlling remote cursor",
+      switchCursorNow: "Switch Cursor Now",
+      remoteDesktop: "Remote Desktop",
+      disconnect: "Disconnect",
+      nearbyTitle: "Nearby Devices (Auto-Discovery)",
+      scanningHint: "Scanning USB-C / Thunderbolt, Ethernet & Wi-Fi",
+      lookingTitle: "Looking for your Windows PC or Mac…",
+      lookingDesc:
+        "Open Cross Remote on your other computer over the same Wi-Fi, Ethernet, or direct USB-C / Thunderbolt cable and it will appear automatically.",
+      connectedOpenRemote: "Connected · Open Remote",
+      instantConnect: "Instant Connect",
+      pairConnect: "Pair & Connect",
+      trustedTooltip: "Trusted device — zero-click reconnect",
+      directTitle: "Direct IP & Remote Access (Anywhere)",
+      directDesc: "Connect via USB/Ethernet IP, Tailscale/ZeroTier, or an E2EE Relay room code.",
+      directAddrLabel: "Direct Address (LAN / USB IP / Tailscale)",
+      directAddrPlaceholder: "e.g. 192.168.1.42 or 169.254.10.2:24800",
+      connect: "Connect",
+      relayRoomLabel: "Remote Relay Room (Outside Home Network)",
+      relayServerPlaceholder: "Relay server host:port (e.g. relay.example.com:24802)",
+      relayCodePlaceholder: "Remote Room Code (CR-XXXX-XXXX)",
+      joinRoom: "Join Room",
+      thisComputer: "This Computer",
+      port: "Port",
+      activeInterfaces: "Active Network Interfaces (Wired prioritized)",
+      wiredShort: "Wired",
+      copyAddr: "Copy address",
+      relayHostCode: "Remote Relay Host Code",
+      copyCode: "Copy code",
+      waitingRelay: "Waiting on Relay…",
+      hostOnRelay: "Host on Relay",
+    },
+    layout: {
+      title: "Universal Display Layout",
+      subtitle:
+        "Choose which monitor and edge bridges your Mac and Windows PC — changes mirror automatically on both sides.",
+      syncBadge: "Live Bidirectional Sync",
+      screenLocked: "Screen Locked",
+      lockToScreen: "Lock to This Screen",
+      testHandoff: "Test Cursor Handoff",
+      thisDevice: "This Device",
+      peerDevice: "Peer Device",
+      primaryBadge: "Primary",
+      subBadge: "Sub",
+      snapped: (dir) => `Snapped ${dir}`,
+      placeHere: (dir) => `Place ${dir}`,
+      dirLabels: { left: "Left", right: "Right", top: "Above", bottom: "Below" },
+      peerPositionLabel: "Peer Position Relative to This Screen",
+      monitorMappingTitle: "Multi-Monitor Target Selection",
+      monitorMappingDesc:
+        "When either PC has multiple monitors, choose exactly which monitor the cursor exits from and enters onto.",
+      localMonitorLabel: "Exit Monitor (This PC)",
+      targetMonitorLabel: "Entry Monitor (Peer PC)",
+      autoPrimary: "Auto (Primary Monitor First)",
+      offsetLabel: "Edge Alignment Offset",
+      seamlessTitle: "Seamless Edge Switching",
+      seamlessDesc: "Glide mouse across the configured monitor edge to control the other PC.",
+      delayLabel: "Edge Resistance Delay (prevents accidental crosses)",
+      cornerGuardLabel: "Corner Dead-Zone (protects window close buttons)",
+      emergencyPrefix: "Emergency Cursor Return:",
+      emergencySuffix: "anytime to immediately reclaim your mouse & keyboard locally.",
+      mirrorSyncNote:
+        "Adjusting display position or target monitor on either OS mirrors immediately to the connected peer app.",
+    },
+    remote: {
+      viewerTitle: "Remote Desktop Viewer",
+      viewerEmptyDesc:
+        "Connect to your Windows PC or Mac first to stream and control its full desktop screen with low-latency encrypted video.",
+      goToDevices: "Go to Devices",
+      startStream: "Start Screen Stream",
+      stopStream: "Stop Stream",
+      fastQuality: "Fast (45%)",
+      balancedQuality: "Balanced (75%)",
+      ultraQuality: "Ultra (90%)",
+      nativeRes: "Native",
+      fit: "Fit",
+      actual: "1:1",
+      fullscreen: "Toggle Fullscreen",
+      keyboardActive: "Keyboard Active",
+      readyToStream: (name) => `Ready to stream ${name}`,
+      readyDesc: "Click “Start Screen Stream” to view and control the remote desktop in real time.",
+      startRemoteBtn: "Start Remote Desktop",
+      waitingFrame: "Waiting for first encrypted frame…",
+    },
+    transfers: {
+      title: "Clipboard & File Transfer",
+      subtitle:
+        "Text and images copied on either computer sync automatically. Send any file with SHA-256 verification.",
+      directFileTitle: "Direct File Transfer",
+      savedTo: "Received files save to",
+      sendFiles: "Send Files",
+      readyToSend: (name) => `Ready to send files to ${name}`,
+      connectToSend: "Connect a device to transfer files at full LAN / USB speed",
+      clipboardTitle: "Universal Clipboard Feed",
+      clipboardDesc: "Live encrypted text & screenshot sync across macOS and Windows",
+      autoSyncOn: "Auto-Sync On",
+      clipboardEmpty: "Copy text or an image on either computer to see it appear here.",
+      sent: "Sent",
+      received: "Received",
+      copyAgain: "Copy again",
+    },
+    settings: {
+      title: "Settings & Permissions",
+      subtitle:
+        "Configure language, OS permissions, Mac ↔ Windows smart keyboard mapping, wired priority, and trusted devices.",
+      languageTitle: "Language",
+      languageDesc: "Choose the display language for Cross Remote.",
+      langAuto: "System Auto",
+      langKo: "한국어 (Korean)",
+      langEn: "English",
+      permissionsTitle: "System Permissions",
+      recheck: "Recheck",
+      accessibilityTitle: "Accessibility (Mouse & Keyboard Control)",
+      screenRecordingTitle: "Screen Recording (Remote Desktop Streaming)",
+      granted: "Granted",
+      actionRequired: "Action required",
+      openSettings: "Open Settings",
+      behaviorTitle: "Keyboard, Clipboard & Link Behavior",
+      smartKeymapTitle: "Smart macOS ⌘ Command ↔ Windows Ctrl Swap",
+      smartKeymapDesc:
+        "Automatically map ⌘C / ⌘V / ⌘Z on Mac to Ctrl+C / Ctrl+V / Ctrl+Z on Windows (and vice versa).",
+      preferWiredTitle: "Prioritize Wired Connections (USB-C / Thunderbolt / Ethernet)",
+      preferWiredDesc: "Automatically choose direct wired routes over Wi-Fi whenever a cable is plugged in.",
+      clipboardSyncTitle: "Universal Clipboard Synchronization",
+      clipboardSyncDesc: "Automatically sync copied text and images between connected computers.",
+      autoReconnectTitle: "Auto-Reconnect Trusted Devices",
+      autoReconnectDesc: "Reconnect seamlessly without prompts whenever a previously paired device comes online.",
+      identityTitle: "Device Identity & Relay Server",
+      deviceNameLabel: "Device Display Name",
+      relayServerLabel: "Default Relay Server (host:port)",
+      saved: "Saved!",
+      saveChanges: "Save Changes",
+      trustedTitle: (n) => `Trusted Devices (${n})`,
+      trustedEmpty: "No trusted devices yet. Pair with a computer once to enable instant zero-click connections.",
+      removeTrust: "Remove trust",
+    },
+    pairing: {
+      pairNewTitle: "Pair New Device",
+      verifyCodeLabel: "Verify 6-Digit Security Code",
+      confirmCodeHint: (name) => `Confirm this matches the code shown on ${name}.`,
+      decline: "Decline",
+      trustAndPair: "Trust & Pair",
+      waitingApproval: "Waiting for Approval",
+      acceptOnPeer: (name) => `Accept on ${name}`,
+      securityPin: "Security PIN",
+      trustedAutoHint: "Once trusted, future connections happen automatically.",
+    },
+  },
+};
+
+export function useTranslations(pref?: LanguagePref): { t: Translations; lang: ResolvedLang } {
+  const lang = resolveLanguage(pref);
+  return { t: DICT[lang], lang };
+}

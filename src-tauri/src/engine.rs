@@ -161,7 +161,8 @@ pub struct EngineState {
     remote_capture_stop: Arc<Mutex<Option<oneshot::Sender<()>>>>,
     remote_video_cfg: Arc<RwLock<RemoteVideoConfig>>,
     relay_host_stop: Arc<Mutex<Option<oneshot::Sender<()>>>>,
-    peer_entry_edge: Arc<Mutex<Option<EdgeDirection>>>,
+    /// Tracks `(return_edge, entered_display_id, controller_return_display_id)` when peer controls us.
+    peer_entry_state: Arc<Mutex<Option<(EdgeDirection, Option<u32>, Option<u32>)>>>,
 }
 
 impl EngineState {
@@ -169,7 +170,6 @@ impl EngineState {
         let config = AppConfig::load_or_create().unwrap_or_else(|_| AppConfig::generate_default());
         let keypair = config.identity_keypair()?;
         let displays = list_displays();
-        let bounds = ScreenBounds::from_displays(&displays);
 
         let profile = DeviceProfile {
             device_id: config.device_id.clone(),
@@ -188,7 +188,7 @@ impl EngineState {
         })?);
 
         let edge_detector = Arc::new(Mutex::new(EdgeSwitchDetector::new(
-            bounds,
+            displays,
             config.placements.clone(),
             config.edge_switch.clone(),
         )));
@@ -213,13 +213,14 @@ impl EngineState {
             remote_capture_stop: Arc::new(Mutex::new(None)),
             remote_video_cfg,
             relay_host_stop: Arc::new(Mutex::new(None)),
-            peer_entry_edge: Arc::new(Mutex::new(None)),
+            peer_entry_state: Arc::new(Mutex::new(None)),
         });
 
         engine.spawn_discovery_forwarder();
         engine.spawn_tcp_listener();
         engine.spawn_input_hook_loop();
         engine.spawn_clipboard_watcher();
+        engine.spawn_display_watcher();
 
         Ok(engine)
     }
@@ -367,7 +368,13 @@ impl EngineState {
                             det.evaluate(x, y, Instant::now())
                         };
                         if let Some(t) = trigger {
-                            engine.hand_off_cursor_to_peer(t.edge, t.edge_pos_norm).await;
+                            engine
+                                .hand_off_cursor_to_peer(
+                                    t.edge,
+                                    t.edge_pos_norm,
+                                    t.target_display_id,
+                                )
+                                .await;
                         }
                     }
                     CapturedLocalInput::MouseMoveRel { dx, dy } => {
@@ -446,6 +453,40 @@ impl EngineState {
         });
     }
 
+    fn spawn_display_watcher(self: &Arc<Self>) {
+        let engine = self.clone();
+        tauri::async_runtime::spawn(async move {
+            let mut interval = tokio::time::interval(Duration::from_secs(3));
+            loop {
+                interval.tick().await;
+                let latest = list_displays();
+                let changed = {
+                    let mut prof = engine.local_profile.write().await;
+                    if prof.displays != latest {
+                        prof.displays = latest.clone();
+                        true
+                    } else {
+                        false
+                    }
+                };
+                if changed {
+                    engine
+                        .edge_detector
+                        .lock()
+                        .await
+                        .update_displays(latest.clone());
+                    let prof_snapshot = engine.local_profile.read().await.clone();
+                    let _ = engine.app.emit("profile-updated", &prof_snapshot);
+                    if engine.session_snapshot.read().await.connected {
+                        engine
+                            .send_to_peer(Message::DisplaysUpdated { displays: latest })
+                            .await;
+                    }
+                }
+            }
+        });
+    }
+
     async fn map_outgoing_key(&self, key: cross_remote_core::protocol::LogicalKey) -> cross_remote_core::protocol::LogicalKey {
         let cfg = self.config.read().await.smart_keymap.clone();
         let peer_os = self
@@ -459,7 +500,12 @@ impl EngineState {
         translate_key_for_peer(key, OsType::current(), peer_os, &cfg)
     }
 
-    pub async fn hand_off_cursor_to_peer(&self, edge: EdgeDirection, edge_pos_norm: f64) {
+    pub async fn hand_off_cursor_to_peer(
+        &self,
+        edge: EdgeDirection,
+        edge_pos_norm: f64,
+        target_display_id: Option<u32>,
+    ) {
         let connected = self.session_snapshot.read().await.connected;
         if !connected {
             return;
@@ -469,6 +515,7 @@ impl EngineState {
         self.send_to_peer(Message::EnterScreen {
             from_edge: edge,
             edge_pos_norm,
+            target_display_id,
         })
         .await;
 
@@ -742,16 +789,24 @@ impl EngineState {
                 added_at_ms: now_ms(),
                 last_known_ips: vec![remote_addr.clone()],
             });
-            // Ensure a default placement exists for this peer (Right edge by default)
+            // Ensure a default placement exists for this peer (Right edge -> peer's primary monitor by default)
             if !cfg
                 .placements
                 .iter()
                 .any(|p| p.peer_device_id == peer_profile.device_id)
             {
+                let primary_peer_disp = peer_profile
+                    .displays
+                    .iter()
+                    .find(|d| d.is_primary)
+                    .or_else(|| peer_profile.displays.first())
+                    .map(|d| d.id);
                 cfg.placements.push(PeerPlacement {
                     peer_device_id: peer_profile.device_id.clone(),
                     edge: EdgeDirection::Right,
                     offset_ratio: 0.0,
+                    local_display_id: None,
+                    target_display_id: primary_peer_disp,
                 });
             }
             let placements_clone = cfg.placements.clone();
@@ -770,10 +825,18 @@ impl EngineState {
                 .iter()
                 .any(|p| p.peer_device_id == peer_profile.device_id)
             {
+                let primary_peer_disp = peer_profile
+                    .displays
+                    .iter()
+                    .find(|d| d.is_primary)
+                    .or_else(|| peer_profile.displays.first())
+                    .map(|d| d.id);
                 cfg.placements.push(PeerPlacement {
                     peer_device_id: peer_profile.device_id.clone(),
                     edge: EdgeDirection::Right,
                     offset_ratio: 0.0,
+                    local_display_id: None,
+                    target_display_id: primary_peer_disp,
                 });
                 let placements_clone = cfg.placements.clone();
                 let _ = cfg.save();
@@ -807,6 +870,30 @@ impl EngineState {
             snap.peer_controlling_us = false;
             snap.remote_desktop_active = false;
             self.emit_session(&snap);
+        }
+
+        // If we initiated the connection, immediately mirror our placement to the peer
+        // so both sides agree on display positions right away.
+        if is_initiator {
+            let placement_opt = self
+                .config
+                .read()
+                .await
+                .placements
+                .iter()
+                .find(|p| p.peer_device_id == peer_profile.device_id)
+                .cloned();
+            if let Some(p) = placement_opt {
+                let _ = msg_tx
+                    .send(Message::LayoutSync {
+                        edge: p.edge,
+                        offset_ratio: p.offset_ratio,
+                        sender_display_id: p.local_display_id,
+                        receiver_display_id: p.target_display_id,
+                        sender_displays: my_profile.displays.clone(),
+                    })
+                    .await;
+            }
         }
 
         // Writer task
@@ -886,12 +973,39 @@ impl EngineState {
             Message::EnterScreen {
                 from_edge,
                 edge_pos_norm,
+                target_display_id,
             } => {
                 let displays = list_displays();
-                let bounds = ScreenBounds::from_displays(&displays);
+                // Use target_display_id if specified, otherwise check our placement's local_display_id,
+                // otherwise fall back to primary monitor (never an unintended sub-monitor!).
+                let peer_id = self
+                    .session_snapshot
+                    .read()
+                    .await
+                    .peer
+                    .as_ref()
+                    .map(|p| p.device_id.clone());
+                let (preferred_local_disp, return_target_disp) = if let Some(pid) = peer_id {
+                    self.config
+                        .read()
+                        .await
+                        .placements
+                        .iter()
+                        .find(|p| p.peer_device_id == pid)
+                        .map(|p| (p.local_display_id, p.target_display_id))
+                        .unwrap_or((None, None))
+                } else {
+                    (None, None)
+                };
+                let chosen_display_id = target_display_id.or(preferred_local_disp);
+                let bounds = ScreenBounds::resolve_display_bounds(&displays, chosen_display_id);
                 let (x, y) = compute_entry_coordinates(bounds, from_edge, edge_pos_norm);
                 let _ = warp_cursor(x, y);
-                *self.peer_entry_edge.lock().await = Some(from_edge.opposite());
+                *self.peer_entry_state.lock().await = Some((
+                    from_edge.opposite(),
+                    chosen_display_id,
+                    return_target_disp,
+                ));
                 let mut snap = self.session_snapshot.write().await;
                 snap.peer_controlling_us = true;
                 self.emit_session(&snap);
@@ -899,27 +1013,106 @@ impl EngineState {
             Message::LeaveScreen {
                 exit_edge,
                 edge_pos_norm,
+                target_display_id,
             } => {
                 let displays = list_displays();
-                let bounds = ScreenBounds::from_displays(&displays);
+                let bounds = ScreenBounds::resolve_display_bounds(&displays, target_display_id);
                 let (x, y) = compute_entry_coordinates(bounds, exit_edge, edge_pos_norm);
                 self.reclaim_local_cursor(Some((x, y))).await;
+            }
+            Message::LayoutSync {
+                edge,
+                offset_ratio,
+                sender_display_id,
+                receiver_display_id,
+                sender_displays,
+            } => {
+                let peer_id = {
+                    let mut snap = self.session_snapshot.write().await;
+                    if let Some(peer) = snap.peer.as_mut() {
+                        if !sender_displays.is_empty() {
+                            peer.displays = sender_displays;
+                        }
+                        let pid = peer.device_id.clone();
+                        self.emit_session(&snap);
+                        Some(pid)
+                    } else {
+                        None
+                    }
+                };
+                if let Some(pid) = peer_id {
+                    let mirrored = PeerPlacement {
+                        peer_device_id: pid.clone(),
+                        edge,
+                        offset_ratio,
+                        local_display_id: sender_display_id,
+                        target_display_id: receiver_display_id,
+                    }
+                    .mirrored_for(pid.clone());
+
+                    let updated_cfg = {
+                        let mut cfg = self.config.write().await;
+                        cfg.placements.retain(|p| p.peer_device_id != pid);
+                        cfg.placements.push(mirrored);
+                        let _ = cfg.save();
+                        cfg.clone()
+                    };
+                    self.edge_detector
+                        .lock()
+                        .await
+                        .update_placements(updated_cfg.placements.clone());
+                    let _ = self.app.emit("config-updated", &updated_cfg);
+                    info!("Applied mirrored display layout from peer {}", pid);
+                }
+            }
+            Message::DisplaysUpdated { displays } => {
+                let mut snap = self.session_snapshot.write().await;
+                if let Some(peer) = snap.peer.as_mut() {
+                    peer.displays = displays;
+                    self.emit_session(&snap);
+                }
             }
             Message::Input(event) => {
                 let displays = self.local_profile.read().await.displays.clone();
                 let _ = inject_input(event, &displays);
 
-                // Seamless return: if peer is controlling us and pushes back across our entry edge,
-                // hand the cursor smoothly back to the peer.
+                // Seamless return: if peer is controlling us and pushes back across the entry
+                // monitor's return edge, hand the cursor smoothly back to the peer.
                 if let InputEvent::MouseMoveRel { dx, dy } = event {
-                    let return_edge = *self.peer_entry_edge.lock().await;
-                    if let (Some(edge), Some((cx, cy))) = (return_edge, get_cursor_position()) {
-                        let bounds = ScreenBounds::from_displays(&displays);
+                    let entry_state = *self.peer_entry_state.lock().await;
+                    if let (Some((edge, entered_disp_id, return_target_disp)), Some((cx, cy))) =
+                        (entry_state, get_cursor_position())
+                    {
+                        let bounds = ScreenBounds::resolve_outgoing_edge_bounds(
+                            &displays,
+                            edge,
+                            entered_disp_id,
+                        );
                         let crossed_back = match edge {
-                            EdgeDirection::Left => cx <= bounds.min_x as f64 + 1.0 && dx < -1.0,
-                            EdgeDirection::Right => cx >= bounds.max_x as f64 - 2.0 && dx > 1.0,
-                            EdgeDirection::Top => cy <= bounds.min_y as f64 + 1.0 && dy < -1.0,
-                            EdgeDirection::Bottom => cy >= bounds.max_y as f64 - 2.0 && dy > 1.0,
+                            EdgeDirection::Left => {
+                                (cx - bounds.min_x as f64).abs() <= 2.0
+                                    && cy >= bounds.min_y as f64
+                                    && cy <= bounds.max_y as f64
+                                    && dx < -1.0
+                            }
+                            EdgeDirection::Right => {
+                                (cx - (bounds.max_x as f64 - 1.0)).abs() <= 2.0
+                                    && cy >= bounds.min_y as f64
+                                    && cy <= bounds.max_y as f64
+                                    && dx > 1.0
+                            }
+                            EdgeDirection::Top => {
+                                (cy - bounds.min_y as f64).abs() <= 2.0
+                                    && cx >= bounds.min_x as f64
+                                    && cx <= bounds.max_x as f64
+                                    && dy < -1.0
+                            }
+                            EdgeDirection::Bottom => {
+                                (cy - (bounds.max_y as f64 - 1.0)).abs() <= 2.0
+                                    && cx >= bounds.min_x as f64
+                                    && cx <= bounds.max_x as f64
+                                    && dy > 1.0
+                            }
                         };
                         if crossed_back {
                             let edge_pos_norm = match edge {
@@ -930,7 +1123,7 @@ impl EngineState {
                                     ((cx - bounds.min_x as f64) / bounds.width()).clamp(0.02, 0.98)
                                 }
                             };
-                            *self.peer_entry_edge.lock().await = None;
+                            *self.peer_entry_state.lock().await = None;
                             {
                                 let mut snap = self.session_snapshot.write().await;
                                 snap.peer_controlling_us = false;
@@ -940,6 +1133,7 @@ impl EngineState {
                                 .send(Message::LeaveScreen {
                                     exit_edge: edge,
                                     edge_pos_norm,
+                                    target_display_id: return_target_disp,
                                 })
                                 .await;
                         }
@@ -1419,6 +1613,7 @@ impl EngineState {
     }
 
     pub async fn update_config(&self, new_cfg: AppConfig) -> Result<AppConfig> {
+        let old_placements = self.config.read().await.placements.clone();
         new_cfg.save()?;
         {
             let mut det = self.edge_detector.lock().await;
@@ -1431,6 +1626,33 @@ impl EngineState {
             prof.control_port = new_cfg.control_port;
         }
         *self.config.write().await = new_cfg.clone();
+
+        // If display placement for the currently connected peer changed, mirror-sync it immediately!
+        let active_peer_id = self
+            .session_snapshot
+            .read()
+            .await
+            .peer
+            .as_ref()
+            .map(|p| p.device_id.clone());
+        if let Some(pid) = active_peer_id {
+            let old_p = old_placements.iter().find(|p| p.peer_device_id == pid);
+            let new_p = new_cfg.placements.iter().find(|p| p.peer_device_id == pid);
+            if let Some(np) = new_p {
+                if old_p != Some(np) {
+                    let sender_displays = self.local_profile.read().await.displays.clone();
+                    self.send_to_peer(Message::LayoutSync {
+                        edge: np.edge,
+                        offset_ratio: np.offset_ratio,
+                        sender_display_id: np.local_display_id,
+                        receiver_display_id: np.target_display_id,
+                        sender_displays,
+                    })
+                    .await;
+                }
+            }
+        }
+
         Ok(new_cfg)
     }
 

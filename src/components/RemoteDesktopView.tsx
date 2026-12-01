@@ -10,6 +10,7 @@ import {
   Wifi,
 } from "lucide-react";
 import { api, isTauriRuntime } from "../api";
+import type { Translations } from "../i18n";
 import type {
   MouseButton,
   RemoteFrameEvent,
@@ -20,6 +21,7 @@ import type {
 interface RemoteDesktopViewProps {
   session: SessionSnapshot;
   videoConfig: RemoteVideoConfig;
+  t: Translations;
   onStart: (cfg: RemoteVideoConfig) => Promise<void>;
   onUpdateVideo: (cfg: RemoteVideoConfig) => Promise<void>;
   onStop: () => Promise<void>;
@@ -29,6 +31,7 @@ interface RemoteDesktopViewProps {
 export const RemoteDesktopView: React.FC<RemoteDesktopViewProps> = ({
   session,
   videoConfig,
+  t,
   onStart,
   onUpdateVideo,
   onStop,
@@ -51,7 +54,6 @@ export const RemoteDesktopView: React.FC<RemoteDesktopViewProps> = ({
     setCfg(videoConfig);
   }, [videoConfig]);
 
-  // Listen directly for incoming JPEG frames and paint via DOM ref (zero React re-render overhead!)
   useEffect(() => {
     if (!isTauriRuntime()) return;
     let unlisten: (() => void) | undefined;
@@ -184,18 +186,15 @@ export const RemoteDesktopView: React.FC<RemoteDesktopViewProps> = ({
         <div className="w-14 h-14 rounded-2xl bg-blue-50 text-blue-600 flex items-center justify-center mx-auto">
           <Monitor className="w-7 h-7" />
         </div>
-        <h2 className="text-xl font-semibold text-slate-900">
-          Remote Desktop Viewer
-        </h2>
+        <h2 className="text-xl font-semibold text-slate-900">{t.remote.viewerTitle}</h2>
         <p className="text-sm text-slate-500 max-w-md mx-auto">
-          Connect to your Windows PC or Mac first to stream and control its full desktop screen
-          with low-latency encrypted video.
+          {t.remote.viewerEmptyDesc}
         </p>
         <button
           onClick={onGoToDevices}
           className="px-5 py-2.5 rounded-xl bg-blue-600 hover:bg-blue-700 text-white text-xs font-semibold transition cursor-pointer"
         >
-          Go to Devices
+          {t.remote.goToDevices}
         </button>
       </div>
     );
@@ -212,7 +211,7 @@ export const RemoteDesktopView: React.FC<RemoteDesktopViewProps> = ({
       onBlur={() => setCaptureFocused(false)}
       className="h-full flex flex-col gap-3 outline-none"
     >
-      {/* Jump Desktop–style Top Toolbar */}
+      {/* Top Toolbar */}
       <div className="apple-card px-4 py-2.5 flex flex-wrap items-center justify-between gap-3 shrink-0">
         <div className="flex items-center gap-3">
           {!session.remote_desktop_active ? (
@@ -221,7 +220,7 @@ export const RemoteDesktopView: React.FC<RemoteDesktopViewProps> = ({
               className="px-3.5 py-1.5 rounded-lg bg-blue-600 hover:bg-blue-700 text-white text-xs font-semibold flex items-center gap-1.5 transition cursor-pointer"
             >
               <Play className="w-3.5 h-3.5" />
-              Start Screen Stream
+              {t.remote.startStream}
             </button>
           ) : (
             <button
@@ -232,11 +231,10 @@ export const RemoteDesktopView: React.FC<RemoteDesktopViewProps> = ({
               className="px-3.5 py-1.5 rounded-lg bg-red-600 hover:bg-red-700 text-white text-xs font-semibold flex items-center gap-1.5 transition cursor-pointer"
             >
               <Square className="w-3.5 h-3.5" />
-              Stop Stream
+              {t.remote.stopStream}
             </button>
           )}
 
-          {/* Monitor picker */}
           {peerDisplays.length > 1 && (
             <select
               value={cfg.display_index}
@@ -245,51 +243,45 @@ export const RemoteDesktopView: React.FC<RemoteDesktopViewProps> = ({
             >
               {peerDisplays.map((d, idx) => (
                 <option key={d.id} value={idx}>
+                  {d.is_primary ? "★ " : ""}
                   {d.name} ({d.width}×{d.height})
                 </option>
               ))}
             </select>
           )}
 
-          {/* FPS */}
           <select
             value={cfg.target_fps}
             onChange={(e) => applyVideoPatch({ target_fps: Number(e.target.value) })}
             className="text-xs px-2 py-1.5 rounded-lg border border-slate-200 bg-slate-50 text-slate-700"
-            title="Target Frame Rate"
           >
             <option value={15}>15 FPS</option>
             <option value={30}>30 FPS</option>
             <option value={60}>60 FPS</option>
           </select>
 
-          {/* Quality */}
           <select
             value={cfg.quality}
             onChange={(e) => applyVideoPatch({ quality: Number(e.target.value) })}
             className="text-xs px-2 py-1.5 rounded-lg border border-slate-200 bg-slate-50 text-slate-700"
-            title="Video Quality"
           >
-            <option value={45}>Fast (45%)</option>
-            <option value={75}>Balanced (75%)</option>
-            <option value={90}>Ultra (90%)</option>
+            <option value={45}>{t.remote.fastQuality}</option>
+            <option value={75}>{t.remote.balancedQuality}</option>
+            <option value={90}>{t.remote.ultraQuality}</option>
           </select>
 
-          {/* Max Width */}
           <select
             value={cfg.max_width}
             onChange={(e) => applyVideoPatch({ max_width: Number(e.target.value) })}
             className="text-xs px-2 py-1.5 rounded-lg border border-slate-200 bg-slate-50 text-slate-700"
-            title="Max Stream Width"
           >
             <option value={1280}>720p (1280px)</option>
             <option value={1920}>1080p (1920px)</option>
             <option value={2560}>QHD (2560px)</option>
-            <option value={0}>Native</option>
+            <option value={0}>{t.remote.nativeRes}</option>
           </select>
         </div>
 
-        {/* Special Keys & View Controls */}
         <div className="flex items-center gap-2">
           <div className="flex items-center gap-1 bg-slate-100 rounded-lg p-1">
             <Keyboard className="w-3.5 h-3.5 text-slate-500 ml-1" />
@@ -314,13 +306,13 @@ export const RemoteDesktopView: React.FC<RemoteDesktopViewProps> = ({
             onClick={() => setScaleMode((m) => (m === "fit" ? "actual" : "fit"))}
             className="px-2.5 py-1.5 rounded-lg border border-slate-200 text-xs font-medium text-slate-700 hover:bg-slate-50 cursor-pointer"
           >
-            {scaleMode === "fit" ? "Fit" : "1:1"}
+            {scaleMode === "fit" ? t.remote.fit : t.remote.actual}
           </button>
 
           <button
             onClick={toggleFullscreen}
             className="p-1.5 rounded-lg border border-slate-200 text-slate-700 hover:bg-slate-50 cursor-pointer"
-            title="Toggle Fullscreen"
+            title={t.remote.fullscreen}
           >
             {isFullscreen ? (
               <Minimize2 className="w-4 h-4" />
@@ -333,7 +325,6 @@ export const RemoteDesktopView: React.FC<RemoteDesktopViewProps> = ({
 
       {/* Stream Viewport */}
       <div className="relative flex-1 rounded-2xl bg-[#0B0F19] border border-slate-800 overflow-auto flex items-center justify-center min-h-[420px]">
-        {/* Performance HUD Pill */}
         <div className="absolute top-3 left-3 z-20 flex items-center gap-2.5 px-3 py-1.5 rounded-full bg-slate-900/75 backdrop-blur-md border border-white/10 text-[11px] text-slate-200 font-mono-code pointer-events-none">
           <span className="flex items-center gap-1">
             {session.is_wired ? (
@@ -362,7 +353,7 @@ export const RemoteDesktopView: React.FC<RemoteDesktopViewProps> = ({
           {captureFocused && (
             <>
               <span className="text-slate-500">|</span>
-              <span className="text-emerald-400">Keyboard Active</span>
+              <span className="text-emerald-400">{t.remote.keyboardActive}</span>
             </>
           )}
         </div>
@@ -371,16 +362,14 @@ export const RemoteDesktopView: React.FC<RemoteDesktopViewProps> = ({
           <div className="text-center space-y-3 p-8">
             <Monitor className="w-12 h-12 text-slate-600 mx-auto" />
             <p className="text-sm font-medium text-slate-300">
-              Ready to stream {session.peer.name}
+              {t.remote.readyToStream(session.peer.name)}
             </p>
-            <p className="text-xs text-slate-500 max-w-sm">
-              Click “Start Screen Stream” to view and control the remote desktop in real time.
-            </p>
+            <p className="text-xs text-slate-500 max-w-sm">{t.remote.readyDesc}</p>
             <button
               onClick={() => onStart(cfg)}
               className="px-5 py-2.5 rounded-xl bg-blue-600 hover:bg-blue-500 text-white text-xs font-semibold transition cursor-pointer"
             >
-              Start Remote Desktop
+              {t.remote.startRemoteBtn}
             </button>
           </div>
         ) : (
@@ -402,7 +391,7 @@ export const RemoteDesktopView: React.FC<RemoteDesktopViewProps> = ({
         {session.remote_desktop_active && !hasFrame && (
           <div className="absolute inset-0 flex flex-col items-center justify-center text-slate-400 gap-2 pointer-events-none">
             <div className="w-6 h-6 border-2 border-blue-500 border-t-transparent rounded-full animate-spin" />
-            <span className="text-xs">Waiting for first encrypted frame…</span>
+            <span className="text-xs">{t.remote.waitingFrame}</span>
           </div>
         )}
       </div>

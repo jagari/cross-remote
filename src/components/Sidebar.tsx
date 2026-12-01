@@ -2,6 +2,7 @@ import React from "react";
 import {
   Cable,
   FolderSync,
+  Globe,
   LayoutGrid,
   Monitor,
   Radar,
@@ -9,7 +10,8 @@ import {
   ShieldAlert,
   Wifi,
 } from "lucide-react";
-import type { NavTab, PermissionStatus, SessionSnapshot } from "../types";
+import type { ResolvedLang, Translations } from "../i18n";
+import type { LanguagePref, NavTab, PermissionStatus, SessionSnapshot } from "../types";
 
 interface SidebarProps {
   activeTab: NavTab;
@@ -17,15 +19,10 @@ interface SidebarProps {
   session: SessionSnapshot;
   peerCount: number;
   permissions: PermissionStatus;
+  t: Translations;
+  lang: ResolvedLang;
+  onQuickToggleLanguage: (next: LanguagePref) => void;
 }
-
-const NAV_ITEMS: { id: NavTab; label: string; icon: React.ComponentType<{ className?: string }> }[] = [
-  { id: "devices", label: "Devices", icon: Radar },
-  { id: "layout", label: "Display Layout", icon: LayoutGrid },
-  { id: "remote", label: "Remote Desktop", icon: Monitor },
-  { id: "transfers", label: "Clipboard & Files", icon: FolderSync },
-  { id: "settings", label: "Settings", icon: Settings },
-];
 
 export const Sidebar: React.FC<SidebarProps> = ({
   activeTab,
@@ -33,10 +30,29 @@ export const Sidebar: React.FC<SidebarProps> = ({
   session,
   peerCount,
   permissions,
+  t,
+  lang,
+  onQuickToggleLanguage,
 }) => {
+  const navItems: {
+    id: NavTab;
+    label: string;
+    icon: React.ComponentType<{ className?: string }>;
+  }[] = [
+    { id: "devices", label: t.nav.devices, icon: Radar },
+    { id: "layout", label: t.nav.layout, icon: LayoutGrid },
+    { id: "remote", label: t.nav.remote, icon: Monitor },
+    { id: "transfers", label: t.nav.transfers, icon: FolderSync },
+    { id: "settings", label: t.nav.settings, icon: Settings },
+  ];
+
   const needsPermission =
     permissions.platform === "macos" &&
     (!permissions.accessibility_granted || !permissions.screen_recording_granted);
+
+  const transportText = session.transport
+    ? t.transport[session.transport]
+    : session.transport_label;
 
   return (
     <aside className="w-60 shrink-0 border-r border-slate-900/[0.07] bg-white/80 backdrop-blur-xl flex flex-col justify-between p-4">
@@ -54,15 +70,13 @@ export const Sidebar: React.FC<SidebarProps> = ({
             <h1 className="text-[15px] font-semibold tracking-tight text-slate-900 leading-tight">
               Cross Remote
             </h1>
-            <p className="text-[11px] font-medium text-slate-500">
-              Mac ↔ Windows Bridge
-            </p>
+            <p className="text-[11px] font-medium text-slate-500">{t.nav.subtitle}</p>
           </div>
         </div>
 
         {/* Navigation */}
         <nav className="space-y-1" aria-label="Primary Navigation">
-          {NAV_ITEMS.map((item) => {
+          {navItems.map((item) => {
             const Icon = item.icon;
             const active = activeTab === item.id;
             return (
@@ -102,7 +116,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
         </nav>
       </div>
 
-      {/* Live Connection Status Pill */}
+      {/* Bottom Status + Quick Language Toggle */}
       <div className="space-y-2.5">
         {needsPermission && (
           <button
@@ -111,23 +125,25 @@ export const Sidebar: React.FC<SidebarProps> = ({
           >
             <div className="flex items-center gap-2 text-amber-800 text-xs font-semibold">
               <ShieldAlert className="w-3.5 h-3.5 shrink-0" />
-              macOS Permissions Needed
+              {t.nav.permissionsNeeded}
             </div>
             <p className="text-[11px] text-amber-700 mt-1 leading-snug">
-              Enable Accessibility & Screen Recording to share input and video.
+              {t.nav.permissionsNeededDesc}
             </p>
           </button>
         )}
 
         <div className="p-3 rounded-xl bg-slate-50 border border-slate-200/80">
           <div className="flex items-center justify-between">
-            <span className="flex items-center gap-2 text-xs font-semibold text-slate-800">
+            <span className="flex items-center gap-2 text-xs font-semibold text-slate-800 truncate">
               <span
-                className={`w-2 h-2 rounded-full ${
+                className={`w-2 h-2 rounded-full shrink-0 ${
                   session.connected ? "bg-emerald-500" : "bg-slate-300"
                 }`}
               />
-              {session.connected ? session.peer?.name ?? "Connected" : "Standby"}
+              <span className="truncate">
+                {session.connected ? session.peer?.name ?? "Connected" : t.nav.standby}
+              </span>
             </span>
             {session.connected && session.rtt_ms !== null && (
               <span className="font-mono-code text-[11px] text-slate-500">
@@ -139,17 +155,31 @@ export const Sidebar: React.FC<SidebarProps> = ({
             {session.connected ? (
               <>
                 {session.is_wired ? (
-                  <Cable className="w-3.5 h-3.5 text-emerald-600" />
+                  <Cable className="w-3.5 h-3.5 text-emerald-600 shrink-0" />
                 ) : (
-                  <Wifi className="w-3.5 h-3.5 text-blue-600" />
+                  <Wifi className="w-3.5 h-3.5 text-blue-600 shrink-0" />
                 )}
-                <span className="truncate">{session.transport_label}</span>
+                <span className="truncate">{transportText}</span>
               </>
             ) : (
-              <span>Listening for nearby devices</span>
+              <span>{t.nav.listeningNearby}</span>
             )}
           </div>
         </div>
+
+        {/* Quick Language Switcher */}
+        <button
+          onClick={() => onQuickToggleLanguage(lang === "ko" ? "en" : "ko")}
+          className="w-full px-3 py-1.5 rounded-xl border border-slate-200/80 bg-white hover:bg-slate-50 text-[11.5px] font-medium text-slate-600 flex items-center justify-between transition cursor-pointer"
+        >
+          <span className="flex items-center gap-1.5">
+            <Globe className="w-3.5 h-3.5 text-slate-400" />
+            <span>{lang === "ko" ? "한국어" : "English"}</span>
+          </span>
+          <span className="text-[10px] font-semibold text-blue-600">
+            {lang === "ko" ? "EN" : "한국어"}
+          </span>
+        </button>
       </div>
     </aside>
   );

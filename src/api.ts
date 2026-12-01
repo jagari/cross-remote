@@ -28,8 +28,8 @@ export const api = {
   disconnectPeer: () => invoke<void>("disconnect_peer"),
   respondPairing: (requestId: string, accepted: boolean) =>
     invoke<void>("respond_pairing", { requestId, accepted }),
-  forceSwitchToPeer: (edge: EdgeDirection) =>
-    invoke<void>("force_switch_to_peer", { edge }),
+  forceSwitchToPeer: (edge: EdgeDirection, targetDisplayId?: number | null) =>
+    invoke<void>("force_switch_to_peer", { edge, targetDisplayId: targetDisplayId ?? null }),
   reclaimCursor: () => invoke<void>("reclaim_cursor"),
   updateConfig: (config: AppConfig) =>
     invoke<AppConfig>("update_config", { config }),

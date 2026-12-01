@@ -260,11 +260,28 @@ pub enum Message {
         from_edge: EdgeDirection,
         /// 0.0..=1.0 position along the crossed edge.
         edge_pos_norm: f64,
+        /// Optional specific monitor ID on the receiving peer to enter on (None = primary/edge monitor).
+        target_display_id: Option<u32>,
     },
     /// Peer notifies controller that cursor exited back toward controller.
     LeaveScreen {
         exit_edge: EdgeDirection,
         edge_pos_norm: f64,
+        /// Optional monitor ID on the controller to return onto.
+        target_display_id: Option<u32>,
+    },
+    /// Real-time mirror sync when either side changes display placement in the UI.
+    LayoutSync {
+        /// Edge on the sender side where the receiver sits.
+        edge: EdgeDirection,
+        offset_ratio: f32,
+        sender_display_id: Option<u32>,
+        receiver_display_id: Option<u32>,
+        sender_displays: Vec<DisplayInfo>,
+    },
+    /// Real-time notification when OS monitor arrangement or count changes on either computer.
+    DisplaysUpdated {
+        displays: Vec<DisplayInfo>,
     },
     Input(InputEvent),
     Clipboard(ClipboardPayload),
