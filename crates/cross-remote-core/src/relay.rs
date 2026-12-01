@@ -24,7 +24,7 @@ pub enum RelayResponse {
     Error { message: String },
 }
 
-/// Connects through a Cross Remote Relay server (Jump Desktop-style WAN access).
+/// Connects through a Cross Remote Relay server for NAT-traversing WAN remote access.
 /// Once the relay pairs both peers, the TCP stream becomes a transparent byte pipe
 /// over which a full X25519 + ChaCha20-Poly1305 E2EE handshake is performed.
 /// The relay server never sees any plaintext input, clipboard, or screen frames.

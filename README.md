@@ -6,7 +6,7 @@
   <p>
     <strong>Mac과 Windows를 하나의 기기처럼.</strong><br />
     Apple Universal Control 스타일의 심리스 키보드·마우스 공유와<br />
-    Jump Desktop 스타일의 암호화 원격 데스크톱을 하나로 통합한 크로스 플랫폼 브릿지
+    초저지연 암호화 원격 데스크톱을 하나로 통합한 크로스 플랫폼 브릿지
   </p>
 
   <p>
@@ -49,7 +49,7 @@
       </p>
     </td>
     <td width="50%" valign="top">
-      <h3>🖥️ Jump Desktop 스타일 원격 데스크톱</h3>
+      <h3>🖥️ 초저지연 암호화 원격 데스크톱</h3>
       <p>
         저지연 암호화 화면 스트리밍으로 언제 어디서나 상대 데스크톱을 직접 제어합니다.
         FPS(15/30/60)·화질·해상도 조절, 멀티 모니터 전환, <code>Ctrl+Alt+Del</code> 특수키 전송,

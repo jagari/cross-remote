@@ -57,7 +57,7 @@ jobs:
           releaseName: "Cross Remote v__VERSION__"
           releaseBody: |
             ## Cross Remote v__VERSION__
-            macOS ↔ Windows seamless mouse/keyboard sharing (Universal Control style) & encrypted remote desktop (Jump Desktop style).
+            macOS ↔ Windows seamless mouse/keyboard sharing & low-latency encrypted remote desktop.
 
             ### Downloads
             - **Windows (64-bit):** Download the `.exe` (NSIS installer) or `.msi` installer below.
