@@ -202,6 +202,8 @@ export interface Translations {
     minimizeToTrayDesc: string;
     showTrayIconTitle: string;
     showTrayIconDesc: string;
+    showTrayTrafficTitle: string;
+    showTrayTrafficDesc: string;
     launchAtLoginTitle: string;
     launchAtLoginDesc: string;
     globalShortcutsTitle: string;
@@ -480,6 +482,8 @@ export const DICT: Record<ResolvedLang, Translations> = {
       minimizeToTrayDesc: "창을 닫아도 백그라운드에서 연결을 유지합니다.",
       showTrayIconTitle: "메뉴바 / 시스템 트레이 아이콘 표시",
       showTrayIconDesc: "끄면 메뉴바 아이콘을 숨깁니다. (숨김 상태에서는 창 닫기 시 앱이 종료됩니다)",
+      showTrayTrafficTitle: "메뉴바 실시간 트래픽 모니터링",
+      showTrayTrafficDesc: "메뉴바 확장 메뉴와 상단 표시줄(macOS)에 실시간 송수신 속도(↑/↓)와 누적 데이터량을 표시합니다.",
       launchAtLoginTitle: "OS 로그인 시 자동 실행 (백그라운드 시작)",
       launchAtLoginDesc: "부팅 후 창을 띄우지 않고 트레이에서 조용히 시작합니다.",
       globalShortcutsTitle: "글로벌 단축키 활성화",
@@ -769,6 +773,8 @@ export const DICT: Record<ResolvedLang, Translations> = {
       minimizeToTrayDesc: "Keep Cross Remote running seamlessly in the background when you close the window.",
       showTrayIconTitle: "Show Menu Bar / System Tray Icon",
       showTrayIconDesc: "Turn off to hide the menu bar icon (closing the window quits the app when hidden).",
+      showTrayTrafficTitle: "Menu Bar Traffic Monitor",
+      showTrayTrafficDesc: "Display live upload/download throughput (↑/↓) and session total in the tray menu and macOS menu bar.",
       launchAtLoginTitle: "Launch at Login (Start Minimized)",
       launchAtLoginDesc: "Automatically start quietly in the background when you sign in.",
       globalShortcutsTitle: "Enable Global Hotkeys",

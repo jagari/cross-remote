@@ -287,6 +287,14 @@ impl SessionCipher {
 
 impl EncryptedSender {
     pub async fn send<W: AsyncWrite + Unpin>(&mut self, writer: &mut W, msg: &Message) -> Result<()> {
+        self.send_counted(writer, msg).await.map(|_| ())
+    }
+
+    pub async fn send_counted<W: AsyncWrite + Unpin>(
+        &mut self,
+        writer: &mut W,
+        msg: &Message,
+    ) -> Result<usize> {
         let raw = encode_message(msg)?;
         let nonce_bytes = SessionCipher::make_nonce(self.nonce);
         self.nonce = self.nonce.checked_add(1).context("send nonce overflow")?;
@@ -298,12 +306,19 @@ impl EncryptedSender {
         writer.write_all(&len.to_be_bytes()).await?;
         writer.write_all(&encrypted).await?;
         writer.flush().await?;
-        Ok(())
+        Ok(4 + encrypted.len())
     }
 }
 
 impl EncryptedReceiver {
     pub async fn recv<R: AsyncRead + Unpin>(&mut self, reader: &mut R) -> Result<Message> {
+        self.recv_counted(reader).await.map(|(m, _)| m)
+    }
+
+    pub async fn recv_counted<R: AsyncRead + Unpin>(
+        &mut self,
+        reader: &mut R,
+    ) -> Result<(Message, usize)> {
         let mut len_buf = [0u8; 4];
         reader.read_exact(&mut len_buf).await?;
         let len = u32::from_be_bytes(len_buf) as usize;
@@ -318,7 +333,8 @@ impl EncryptedReceiver {
             .cipher
             .decrypt(Nonce::from_slice(&nonce_bytes), encrypted.as_slice())
             .map_err(|_| anyhow::anyhow!("AEAD decrypt failed"))?;
-        decode_message(&plaintext)
+        let msg = decode_message(&plaintext)?;
+        Ok((msg, 4 + len))
     }
 }
 

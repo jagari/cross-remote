@@ -239,6 +239,10 @@ pub struct EngineState {
     input_events_received: Arc<AtomicU64>,
     frames_sent: Arc<AtomicU64>,
     frames_dropped: Arc<AtomicU64>,
+    bytes_sent: Arc<AtomicU64>,
+    bytes_recv: Arc<AtomicU64>,
+    tx_bytes_per_sec: Arc<AtomicU64>,
+    rx_bytes_per_sec: Arc<AtomicU64>,
     reconnect_count: Arc<AtomicU64>,
     wired_upgrade_count: Arc<AtomicU64>,
     diagnostic_logs: Arc<RwLock<VecDeque<DiagnosticLogEntry>>>,
@@ -310,6 +314,10 @@ impl EngineState {
             input_events_received: Arc::new(AtomicU64::new(0)),
             frames_sent: Arc::new(AtomicU64::new(0)),
             frames_dropped: Arc::new(AtomicU64::new(0)),
+            bytes_sent: Arc::new(AtomicU64::new(0)),
+            bytes_recv: Arc::new(AtomicU64::new(0)),
+            tx_bytes_per_sec: Arc::new(AtomicU64::new(0)),
+            rx_bytes_per_sec: Arc::new(AtomicU64::new(0)),
             reconnect_count: Arc::new(AtomicU64::new(0)),
             wired_upgrade_count: Arc::new(AtomicU64::new(0)),
             diagnostic_logs: Arc::new(RwLock::new(VecDeque::with_capacity(80))),
@@ -322,6 +330,7 @@ impl EngineState {
         engine.spawn_clipboard_watcher();
         engine.spawn_display_watcher();
         engine.spawn_auto_update_checker();
+        engine.spawn_tray_monitor_loop();
 
         Ok(engine)
     }
@@ -1706,21 +1715,34 @@ impl EngineState {
             }
         }
 
+        // Reset session traffic counters on new session
+        self.bytes_sent.store(0, Ordering::Relaxed);
+        self.bytes_recv.store(0, Ordering::Relaxed);
+        self.tx_bytes_per_sec.store(0, Ordering::Relaxed);
+        self.rx_bytes_per_sec.store(0, Ordering::Relaxed);
+        self.refresh_tray_now().await;
+
         // Priority-biased writer task: Heartbeat > Discrete Control/Clicks/Keys > Coalesced Mouse > Video
         let writer_mouse_delta = pending_mouse_delta.clone();
         let writer_mouse_notify = mouse_notify.clone();
         let writer_frame_slot = latest_frame.clone();
         let writer_notify = frame_notify.clone();
         let writer_frames_sent = self.frames_sent.clone();
+        let writer_bytes_sent = self.bytes_sent.clone();
         let writer_handle = tauri::async_runtime::spawn(async move {
             loop {
                 tokio::select! {
                     biased;
                     maybe_ping = ping_rx.recv() => {
                         let Some(msg) = maybe_ping else { break };
-                        if let Err(err) = enc_tx.send(&mut write_half, &msg).await {
-                            debug!("Heartbeat writer closed: {}", err);
-                            break;
+                        match enc_tx.send_counted(&mut write_half, &msg).await {
+                            Ok(n) => {
+                                writer_bytes_sent.fetch_add(n as u64, Ordering::Relaxed);
+                            }
+                            Err(err) => {
+                                debug!("Heartbeat writer closed: {}", err);
+                                break;
+                            }
                         }
                     }
                     maybe_msg = msg_rx.recv() => {
@@ -1740,18 +1762,28 @@ impl EngineState {
                                 vals
                             };
                             if dx != 0.0 || dy != 0.0 {
-                                if let Err(err) = enc_tx
-                                    .send(&mut write_half, &Message::Input(InputEvent::MouseMoveRel { dx, dy }))
+                                match enc_tx
+                                    .send_counted(&mut write_half, &Message::Input(InputEvent::MouseMoveRel { dx, dy }))
                                     .await
                                 {
-                                    debug!("Mouse flush before button closed: {}", err);
-                                    break;
+                                    Ok(n) => {
+                                        writer_bytes_sent.fetch_add(n as u64, Ordering::Relaxed);
+                                    }
+                                    Err(err) => {
+                                        debug!("Mouse flush before button closed: {}", err);
+                                        break;
+                                    }
                                 }
                             }
                         }
-                        if let Err(err) = enc_tx.send(&mut write_half, &msg).await {
-                            debug!("Priority writer closed: {}", err);
-                            break;
+                        match enc_tx.send_counted(&mut write_half, &msg).await {
+                            Ok(n) => {
+                                writer_bytes_sent.fetch_add(n as u64, Ordering::Relaxed);
+                            }
+                            Err(err) => {
+                                debug!("Priority writer closed: {}", err);
+                                break;
+                            }
                         }
                     }
                     _ = writer_mouse_notify.notified() => {
@@ -1762,21 +1794,31 @@ impl EngineState {
                             vals
                         };
                         if dx != 0.0 || dy != 0.0 {
-                            if let Err(err) = enc_tx
-                                .send(&mut write_half, &Message::Input(InputEvent::MouseMoveRel { dx, dy }))
+                            match enc_tx
+                                .send_counted(&mut write_half, &Message::Input(InputEvent::MouseMoveRel { dx, dy }))
                                 .await
                             {
-                                debug!("Mouse writer closed: {}", err);
-                                break;
+                                Ok(n) => {
+                                    writer_bytes_sent.fetch_add(n as u64, Ordering::Relaxed);
+                                }
+                                Err(err) => {
+                                    debug!("Mouse writer closed: {}", err);
+                                    break;
+                                }
                             }
                         }
                     }
                     _ = writer_notify.notified() => {
                         let frame_opt = writer_frame_slot.lock().await.take();
                         if let Some(frame) = frame_opt {
-                            if let Err(err) = enc_tx.send(&mut write_half, &Message::ScreenFrame(frame)).await {
-                                debug!("Video writer closed: {}", err);
-                                break;
+                            match enc_tx.send_counted(&mut write_half, &Message::ScreenFrame(frame)).await {
+                                Ok(n) => {
+                                    writer_bytes_sent.fetch_add(n as u64, Ordering::Relaxed);
+                                }
+                                Err(err) => {
+                                    debug!("Video writer closed: {}", err);
+                                    break;
+                                }
                             }
                             writer_frames_sent.fetch_add(1, Ordering::Relaxed);
                         }
@@ -1820,6 +1862,7 @@ impl EngineState {
         let reader_tx = msg_tx.clone();
         let reader_ping_tx = ping_tx.clone();
         let reader_pong_ref = last_pong_ms.clone();
+        let reader_bytes_recv = self.bytes_recv.clone();
         tauri::async_runtime::spawn(async move {
             let mut dropped_unexpectedly = false;
             let mut replaced_by_newer = false;
@@ -1836,9 +1879,10 @@ impl EngineState {
                             .await;
                         break;
                     }
-                    res = enc_rx.recv(&mut read_half) => {
+                    res = enc_rx.recv_counted(&mut read_half) => {
                         match res {
-                            Ok(msg) => {
+                            Ok((msg, n)) => {
+                                reader_bytes_recv.fetch_add(n as u64, Ordering::Relaxed);
                                 reader_pong_ref.store(now_ms(), Ordering::Relaxed);
                                 reader_engine
                                     .handle_peer_message(msg, &reader_tx, &reader_ping_tx, session_id)
@@ -2669,11 +2713,86 @@ impl EngineState {
         self.reclaim_local_cursor(None).await;
         *self.peer_entry_state.lock().await = None;
         self.discovery.set_low_power_mode(false);
+        self.tx_bytes_per_sec.store(0, Ordering::Relaxed);
+        self.rx_bytes_per_sec.store(0, Ordering::Relaxed);
         let relay_hosting = self.session_snapshot.read().await.relay_hosting;
         let mut snap = SessionSnapshot::default();
         snap.relay_hosting = relay_hosting;
         *self.session_snapshot.write().await = snap.clone();
         self.emit_session(&snap);
+        self.refresh_tray_now().await;
+    }
+
+    pub async fn tray_snapshot(&self) -> crate::tray::TraySnapshot {
+        let cfg = self.config.read().await;
+        let snap = self.session_snapshot.read().await;
+        let transport_key = snap.transport.map(|t| match t {
+            LinkTransport::UsbDirect => "usb_direct".to_string(),
+            LinkTransport::Ethernet => "ethernet".to_string(),
+            LinkTransport::Wifi => "wifi".to_string(),
+            LinkTransport::Vpn => "vpn".to_string(),
+            LinkTransport::Relay => "relay".to_string(),
+            LinkTransport::Unknown => "unknown".to_string(),
+        });
+        let total =
+            self.bytes_sent.load(Ordering::Relaxed) + self.bytes_recv.load(Ordering::Relaxed);
+        crate::tray::TraySnapshot {
+            language: cfg.language.clone(),
+            show_tray_icon: cfg.show_tray_icon,
+            show_tray_traffic: cfg.show_tray_traffic,
+            screen_locked: cfg.edge_switch.locked,
+            connected: snap.connected,
+            peer_name: snap.peer.as_ref().map(|p| p.name.clone()),
+            transport_key,
+            rtt_ms: snap.rtt_ms,
+            tx_bytes_per_sec: self.tx_bytes_per_sec.load(Ordering::Relaxed),
+            rx_bytes_per_sec: self.rx_bytes_per_sec.load(Ordering::Relaxed),
+            total_bytes: total,
+        }
+    }
+
+    pub async fn refresh_tray_now(&self) {
+        let snap = self.tray_snapshot().await;
+        crate::tray::refresh_tray(&self.app, &snap);
+    }
+
+    fn spawn_tray_monitor_loop(self: &Arc<Self>) {
+        let engine = self.clone();
+        tauri::async_runtime::spawn(async move {
+            let mut interval = tokio::time::interval(Duration::from_millis(1500));
+            let mut prev_sent = 0u64;
+            let mut prev_recv = 0u64;
+            let mut last_snap: Option<crate::tray::TraySnapshot> = None;
+            loop {
+                interval.tick().await;
+                let cur_sent = engine.bytes_sent.load(Ordering::Relaxed);
+                let cur_recv = engine.bytes_recv.load(Ordering::Relaxed);
+                let d_sent = cur_sent.saturating_sub(prev_sent);
+                let d_recv = cur_recv.saturating_sub(prev_recv);
+                prev_sent = cur_sent;
+                prev_recv = cur_recv;
+
+                // Convert 1.5s delta to bytes/sec
+                let tx_bps = (d_sent * 1000) / 1500;
+                let rx_bps = (d_recv * 1000) / 1500;
+                engine.tx_bytes_per_sec.store(tx_bps, Ordering::Relaxed);
+                engine.rx_bytes_per_sec.store(rx_bps, Ordering::Relaxed);
+
+                let snap = engine.tray_snapshot().await;
+                if last_snap.as_ref() != Some(&snap) {
+                    crate::tray::refresh_tray(&engine.app, &snap);
+                    last_snap = Some(snap);
+                }
+            }
+        });
+    }
+
+    pub async fn toggle_tray_traffic(&self) -> Result<bool> {
+        let mut cfg = self.config.read().await.clone();
+        cfg.show_tray_traffic = !cfg.show_tray_traffic;
+        let enabled = cfg.show_tray_traffic;
+        self.update_config(cfg).await?;
+        Ok(enabled)
     }
 
     pub async fn update_config(&self, new_cfg: AppConfig) -> Result<AppConfig> {
@@ -2739,6 +2858,13 @@ impl EngineState {
         }
 
         let _ = self.app.emit("config-updated", &new_cfg);
+        if old_cfg.language != new_cfg.language
+            || old_cfg.show_tray_traffic != new_cfg.show_tray_traffic
+            || old_cfg.show_tray_icon != new_cfg.show_tray_icon
+            || old_cfg.edge_switch.locked != new_cfg.edge_switch.locked
+        {
+            self.refresh_tray_now().await;
+        }
         Ok(new_cfg)
     }
 

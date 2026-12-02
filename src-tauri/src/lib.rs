@@ -24,10 +24,11 @@ pub fn run() {
         .setup(move |app| {
             let engine = EngineState::initialize(app.handle().clone())
                 .expect("failed to initialize Cross Remote engine");
-            let show_tray = tauri::async_runtime::block_on(async {
-                engine.config.read().await.show_tray_icon
+            let initial_tray = tauri::async_runtime::block_on(async {
+                engine.tray_snapshot().await
             });
-            tray::setup_tray(app, engine.clone(), show_tray)?;
+            let show_tray = initial_tray.show_tray_icon;
+            tray::setup_tray(app, engine.clone(), &initial_tray)?;
             app.manage(engine);
 
             if let Some(win) = app.get_webview_window("main") {

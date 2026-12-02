@@ -70,10 +70,10 @@ export const OnboardingModal: React.FC<OnboardingModalProps> = ({
   const currentBullets = bulletsList[step];
 
   return (
-    <div className="fixed inset-0 z-50 bg-slate-900/50 backdrop-blur-md flex items-center justify-center p-4">
-      <div className="bg-white rounded-3xl shadow-2xl border border-slate-200/80 max-w-lg w-full overflow-hidden">
-        {/* Top gradient header */}
-        <div className="bg-gradient-to-br from-blue-600 via-indigo-600 to-sky-500 px-7 pt-6 pb-7 text-white relative">
+    <div className="fixed inset-0 z-50 bg-[#12161F]/55 backdrop-blur-[2px] flex items-center justify-center p-4">
+      <div className="bg-white rounded-xl shadow-2xl border border-[#D5DBE4] max-w-lg w-full overflow-hidden">
+        {/* Top matte dark glass console header */}
+        <div className="bg-[#0F141D] px-7 pt-6 pb-7 text-white relative border-b border-[#232B3A]">
           <div className="flex items-center justify-between mb-5">
             <div className="flex items-center gap-1.5">
               {Array.from({ length: totalSteps }).map((_, i) => (
@@ -81,7 +81,7 @@ export const OnboardingModal: React.FC<OnboardingModalProps> = ({
                   key={i}
                   onClick={() => setStep(i)}
                   className={`h-1.5 rounded-full transition-all cursor-pointer ${
-                    i === step ? "w-7 bg-white" : "w-2 bg-white/40 hover:bg-white/60"
+                    i === step ? "w-7 bg-[#4F74FF]" : "w-2 bg-white/25 hover:bg-white/45"
                   }`}
                   aria-label={`Step ${i + 1}`}
                 />
@@ -91,28 +91,28 @@ export const OnboardingModal: React.FC<OnboardingModalProps> = ({
             <div className="flex items-center gap-2">
               <button
                 onClick={() => onChangeLanguage(lang === "ko" ? "en" : "ko")}
-                className="px-2.5 py-1 rounded-full bg-white/15 hover:bg-white/25 text-[11px] font-semibold flex items-center gap-1 transition cursor-pointer"
+                className="px-2.5 py-1 rounded-md bg-white/10 hover:bg-white/20 text-[11px] font-semibold flex items-center gap-1 transition-colors cursor-pointer"
               >
                 <Globe className="w-3 h-3" />
                 {lang === "ko" ? "EN" : "한국어"}
               </button>
               <button
                 onClick={finish}
-                className="px-2.5 py-1 rounded-full bg-white/15 hover:bg-white/25 text-[11px] font-medium transition cursor-pointer"
+                className="px-2.5 py-1 rounded-md bg-white/10 hover:bg-white/20 text-[11px] font-medium text-slate-300 transition-colors cursor-pointer"
               >
                 {t.onboarding.skip}
               </button>
             </div>
           </div>
 
-          <div className="w-12 h-12 rounded-2xl bg-white/15 backdrop-blur flex items-center justify-center mb-4">
-            <StepIcon className="w-6 h-6 text-white" />
+          <div className="w-11 h-11 rounded-lg bg-[#1E4BFF]/20 border border-[#4F74FF]/40 flex items-center justify-center mb-4">
+            <StepIcon className="w-5 h-5 text-[#6D8CFF]" />
           </div>
 
-          <h2 className="text-xl font-semibold tracking-tight leading-snug">
+          <h2 className="font-display text-xl font-bold tracking-tight leading-snug">
             {titles[step]}
           </h2>
-          <p className="text-xs text-blue-100 mt-1.5 leading-relaxed">{subtitles[step]}</p>
+          <p className="text-xs text-slate-400 mt-1.5 leading-relaxed">{subtitles[step]}</p>
         </div>
 
         {/* Body */}

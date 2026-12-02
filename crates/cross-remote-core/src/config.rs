@@ -69,6 +69,8 @@ pub struct AppConfig {
     pub minimize_to_tray_on_close: bool,
     #[serde(default = "default_true")]
     pub show_tray_icon: bool,
+    #[serde(default = "default_true")]
+    pub show_tray_traffic: bool,
     #[serde(default)]
     pub launch_at_login: bool,
     #[serde(default = "default_true")]
@@ -127,6 +129,7 @@ impl AppConfig {
             auto_check_updates: true,
             minimize_to_tray_on_close: true,
             show_tray_icon: true,
+            show_tray_traffic: true,
             launch_at_login: false,
             global_shortcuts_enabled: true,
             onboarding_completed: false,
