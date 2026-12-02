@@ -1,13 +1,15 @@
 {
   "name": "cross-remote",
   "private": true,
-  "version": "0.6.0",
+  "version": "0.6.1",
   "type": "module",
   "scripts": {
     "dev": "vite",
     "build": "tsc && vite build",
     "preview": "vite preview",
-    "tauri": "tauri"
+    "tauri": "tauri",
+    "build:mac": "npx tauri build --bundles app && bash scripts/sign-macos-app.sh",
+    "install:mac": "npx tauri build --bundles app && INSTALL_TO_APPS=1 bash scripts/sign-macos-app.sh"
   },
   "dependencies": {
     "@tauri-apps/api": "^2.5.0",

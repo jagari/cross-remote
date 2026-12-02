@@ -357,6 +357,48 @@ fn stage_and_spawn_patcher(archive_path: &Path) -> Result<bool> {
         return Ok(false);
     };
 
+    // Preserve macOS TCC permissions (Accessibility & Screen Recording) across updates:
+    // Clear quarantine xattrs and, if the downloaded release is ad-hoc signed, re-sign it
+    // with the exact same local Keychain certificate + fixed bundle identifier so macOS TCC's
+    // Designated Requirement continues to match without ever re-prompting for permissions.
+    let _ = Command::new("xattr").args(["-cr"]).arg(&new_app).status();
+    if !is_officially_signed_developer_id(&new_app) {
+        if let Some(identity) = detect_macos_signing_identity(&target_app) {
+            info!(
+                "Re-signing staged macOS update with '{}' to preserve TCC permissions",
+                identity
+            );
+            let sign_ok = Command::new("codesign")
+                .args([
+                    "--force",
+                    "--deep",
+                    "--sign",
+                    &identity,
+                    "--identifier",
+                    "io.crossremote.desktop",
+                ])
+                .arg(&new_app)
+                .status()
+                .map(|s| s.success())
+                .unwrap_or(false);
+            if sign_ok {
+                let verified = Command::new("codesign")
+                    .args(["--verify", "--deep", "--strict"])
+                    .arg(&new_app)
+                    .status()
+                    .map(|s| s.success())
+                    .unwrap_or(false);
+                if verified {
+                    info!("Verified stable macOS signature on staged update");
+                } else {
+                    tracing::warn!("Staged macOS re-sign verification failed");
+                }
+            } else {
+                tracing::warn!("Could not re-sign staged update with '{}'", identity);
+            }
+        }
+    }
+
     // Spawn detached atomic swap + relaunch script that runs right after this PID exits
     let pid = std::process::id();
     let script_path = staging_dir.join("apply_patch.sh");
@@ -418,6 +460,79 @@ fn find_app_bundle(dir: &Path) -> Option<PathBuf> {
     std::fs::read_dir(dir).ok()?.flatten().map(|e| e.path()).find(|p| {
         p.extension().and_then(|e| e.to_str()) == Some("app")
     })
+}
+
+#[cfg(target_os = "macos")]
+fn is_officially_signed_developer_id(app_path: &Path) -> bool {
+    let Ok(out) = std::process::Command::new("codesign")
+        .args(["-dvv"])
+        .arg(app_path)
+        .output()
+    else {
+        return false;
+    };
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    parse_codesign_authority(&stderr)
+        .is_some_and(|auth| auth.starts_with("Developer ID Application:"))
+}
+
+#[cfg(target_os = "macos")]
+fn detect_macos_signing_identity(target_app: &Path) -> Option<String> {
+    // 1) Prefer the exact certificate already signing the installed app so TCC keeps matching.
+    if target_app.exists() {
+        if let Ok(out) = std::process::Command::new("codesign")
+            .args(["-dvv"])
+            .arg(target_app)
+            .output()
+        {
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            if let Some(auth) = parse_codesign_authority(&stderr) {
+                return Some(auth);
+            }
+        }
+    }
+
+    // 2) Otherwise select the best valid code-signing identity from the user's Keychain.
+    let out = std::process::Command::new("security")
+        .args(["find-identity", "-v", "-p", "codesigning"])
+        .output()
+        .ok()?;
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    parse_keychain_identity(&stdout)
+}
+
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+fn parse_codesign_authority(codesign_stderr: &str) -> Option<String> {
+    for line in codesign_stderr.lines() {
+        if let Some(rest) = line.trim().strip_prefix("Authority=") {
+            let auth = rest.trim();
+            if !auth.is_empty() && !auth.eq_ignore_ascii_case("adhoc") {
+                return Some(auth.to_string());
+            }
+        }
+    }
+    None
+}
+
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+fn parse_keychain_identity(security_stdout: &str) -> Option<String> {
+    let mut candidates: Vec<String> = Vec::new();
+    for line in security_stdout.lines() {
+        if let Some(start) = line.find('"') {
+            if let Some(end) = line[start + 1..].find('"') {
+                let name = line[start + 1..start + 1 + end].trim();
+                if !name.is_empty() {
+                    candidates.push(name.to_string());
+                }
+            }
+        }
+    }
+    candidates
+        .iter()
+        .find(|c| c.starts_with("Developer ID Application:"))
+        .or_else(|| candidates.iter().find(|c| c.starts_with("Apple Development:")))
+        .or_else(|| candidates.first())
+        .cloned()
 }
 
 /// Windows true silent in-place patcher:
@@ -515,5 +630,24 @@ mod tests {
         assert!(is_newer_version("0.9.9", "1.0.0"));
         assert!(!is_newer_version("0.3.0", "0.3.0"));
         assert!(!is_newer_version("0.3.0", "0.2.9"));
+    }
+
+    #[test]
+    fn parses_macos_codesign_and_keychain_identities() {
+        let codesign_out = "Executable=/Applications/Cross Remote.app/Contents/MacOS/cross-remote-app\n\
+Identifier=io.crossremote.desktop\n\
+Authority=Apple Development: dev@example.com (TEAM123)\n\
+Authority=Apple Root CA\n";
+        assert_eq!(
+            parse_codesign_authority(codesign_out).as_deref(),
+            Some("Apple Development: dev@example.com (TEAM123)")
+        );
+        assert_eq!(parse_codesign_authority("Signature=adhoc\n"), None);
+
+        let keychain_out = "  1) AAAA \"Self Signed Local\"\n  2) BBBB \"Apple Development: dev@example.com (TEAM123)\"\n     2 valid identities found\n";
+        assert_eq!(
+            parse_keychain_identity(keychain_out).as_deref(),
+            Some("Apple Development: dev@example.com (TEAM123)")
+        );
     }
 }
