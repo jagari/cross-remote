@@ -149,6 +149,7 @@ export interface AppConfig {
   auto_check_updates: boolean;
   minimize_to_tray_on_close: boolean;
   show_tray_icon: boolean;
+  show_tray_traffic: boolean;
   launch_at_login: boolean;
   global_shortcuts_enabled: boolean;
   onboarding_completed: boolean;

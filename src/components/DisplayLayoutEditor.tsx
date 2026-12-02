@@ -1,10 +1,11 @@
-import React from "react";
+import React, { useRef, useState } from "react";
 import {
   ArrowDown,
   ArrowLeft,
   ArrowRight,
   ArrowUp,
   Check,
+  GripHorizontal,
   Laptop,
   Lock,
   Monitor,
@@ -103,31 +104,116 @@ export const DisplayLayoutEditor: React.FC<DisplayLayoutEditorProps> = ({
     peerDisplays[0]?.id ??
     null;
 
+  // Pointer-event drag & drop state (conflict-free with Tauri native file drag-and-drop)
+  const canvasRef = useRef<HTMLDivElement>(null);
+  const [dragState, setDragState] = useState<{
+    pointerId: number;
+    startClientX: number;
+    startClientY: number;
+    x: number;
+    y: number;
+    dragging: boolean;
+    hoverEdge: EdgeDirection;
+  } | null>(null);
+
+  const computeNearestEdge = (clientX: number, clientY: number): EdgeDirection => {
+    const rect = canvasRef.current?.getBoundingClientRect();
+    if (!rect) return currentPlacement.edge;
+    const cx = rect.left + rect.width / 2;
+    const cy = rect.top + rect.height / 2;
+    // Normalize by canvas aspect ratio so diagonal quadrants match the 3x3 visual grid
+    const nx = (clientX - cx) / Math.max(1, rect.width / 2);
+    const ny = (clientY - cy) / Math.max(1, rect.height / 2);
+    if (Math.abs(nx) >= Math.abs(ny)) {
+      return nx >= 0 ? "right" : "left";
+    }
+    return ny >= 0 ? "bottom" : "top";
+  };
+
+  const handlePeerPointerDown = (e: React.PointerEvent) => {
+    if (e.button !== 0) return;
+    // Don't hijack clicks on inner multi-monitor sub-buttons
+    if ((e.target as HTMLElement).closest("button")) return;
+    const rect = canvasRef.current?.getBoundingClientRect();
+    if (!rect) return;
+    e.preventDefault();
+    (e.currentTarget as HTMLElement).setPointerCapture(e.pointerId);
+    setDragState({
+      pointerId: e.pointerId,
+      startClientX: e.clientX,
+      startClientY: e.clientY,
+      x: e.clientX - rect.left,
+      y: e.clientY - rect.top,
+      dragging: false,
+      hoverEdge: currentPlacement.edge,
+    });
+  };
+
+  const handlePeerPointerMove = (e: React.PointerEvent) => {
+    if (!dragState || e.pointerId !== dragState.pointerId) return;
+    const rect = canvasRef.current?.getBoundingClientRect();
+    if (!rect) return;
+    const dist = Math.hypot(
+      e.clientX - dragState.startClientX,
+      e.clientY - dragState.startClientY
+    );
+    const dragging = dragState.dragging || dist > 6;
+    if (!dragging) return;
+    const hoverEdge = computeNearestEdge(e.clientX, e.clientY);
+    setDragState((prev) =>
+      prev
+        ? {
+            ...prev,
+            dragging: true,
+            x: Math.max(24, Math.min(rect.width - 24, e.clientX - rect.left)),
+            y: Math.max(24, Math.min(rect.height - 24, e.clientY - rect.top)),
+            hoverEdge,
+          }
+        : null
+    );
+  };
+
+  const handlePeerPointerUp = (e: React.PointerEvent) => {
+    if (!dragState || e.pointerId !== dragState.pointerId) return;
+    if ((e.currentTarget as HTMLElement).hasPointerCapture(e.pointerId)) {
+      (e.currentTarget as HTMLElement).releasePointerCapture(e.pointerId);
+    }
+    const finalEdge = computeNearestEdge(e.clientX, e.clientY);
+    const wasDragging = dragState.dragging;
+    setDragState(null);
+    if (wasDragging && finalEdge !== currentPlacement.edge) {
+      void patchPlacement({ edge: finalEdge });
+    }
+  };
+
+  const isDraggingPeer = Boolean(dragState?.dragging);
+  const dragHoverEdge = isDraggingPeer ? dragState!.hoverEdge : null;
+
   return (
     <div className="space-y-6 max-w-5xl mx-auto">
       <div className="flex flex-wrap items-end justify-between gap-4">
         <div>
           <div className="flex items-center gap-2.5">
-            <h2 className="text-2xl font-semibold tracking-tight text-slate-900">
+            <h2 className="font-display text-[22px] font-bold tracking-tight text-[#12161F]">
               {t.layout.title}
             </h2>
             {session.connected && (
-              <span className="inline-flex items-center gap-1 text-[11px] font-semibold px-2.5 py-0.5 rounded-full bg-emerald-50 text-emerald-700 border border-emerald-200">
+              <span className="inline-flex items-center gap-1 text-[11px] font-semibold px-2.5 py-0.5 rounded-md bg-[#ECFDF5] text-[#047857] border border-[#A7F3D0]">
                 <RefreshCw className="w-3 h-3" />
                 {t.layout.syncBadge}
               </span>
             )}
           </div>
-          <p className="text-sm text-slate-500 mt-1">{t.layout.subtitle}</p>
+          <p className="text-[13px] text-[#4B5566] mt-0.5">{t.layout.subtitle}</p>
         </div>
 
         <div className="flex items-center gap-2">
           <button
             onClick={() => updateEdgeConfig({ locked: !config.edge_switch.locked })}
-            className={`px-3.5 py-2 rounded-xl text-xs font-semibold flex items-center gap-1.5 border transition cursor-pointer ${
+            className={`px-3.5 py-2 rounded-lg text-xs font-semibold flex items-center gap-1.5 border transition-colors cursor-pointer ${
               config.edge_switch.locked
-                ? "bg-amber-50 text-amber-800 border-amber-200"
-                : "bg-white text-slate-700 border-slate-200 hover:bg-slate-50"
+                ? "bg-[#FFFBEB] text-[#92400E] border-[#FDE68A]"
+                : "bg-white text-[#4B5566] border-[#D5DBE4] hover:bg-[#F5F7FA]"
             }`}
           >
             {config.edge_switch.locked ? (
@@ -146,7 +232,7 @@ export const DisplayLayoutEditor: React.FC<DisplayLayoutEditorProps> = ({
               onClick={() =>
                 onForceSwitch(currentPlacement.edge, currentPlacement.target_display_id)
               }
-              className="px-4 py-2 rounded-xl bg-blue-600 hover:bg-blue-700 text-white text-xs font-semibold flex items-center gap-1.5 transition cursor-pointer"
+              className="px-4 py-2 rounded-lg bg-[#1E4BFF] hover:bg-[#143CE0] text-white text-xs font-semibold flex items-center gap-1.5 transition-colors cursor-pointer"
             >
               <MousePointerClick className="w-3.5 h-3.5" />
               {t.layout.testHandoff}
@@ -155,24 +241,23 @@ export const DisplayLayoutEditor: React.FC<DisplayLayoutEditorProps> = ({
         </div>
       </div>
 
-      {/* Apple-Style Spatial Canvas */}
-      <section className="apple-card p-6">
-        <div className="relative rounded-2xl bg-gradient-to-b from-slate-100/90 to-slate-200/50 border border-slate-200/80 min-h-[340px] py-6 px-3 flex items-center justify-center overflow-hidden">
-          <div
-            className="absolute inset-0 opacity-40"
-            style={{
-              backgroundImage: "radial-gradient(#94a3b8 1px, transparent 1px)",
-              backgroundSize: "20px 20px",
-            }}
-          />
-
+      {/* Spatial Desk Layout Canvas (Click OR Drag-and-Drop) */}
+      <section className="console-plate p-4">
+        <div
+          ref={canvasRef}
+          className={`relative rounded-lg bg-[#E5E9F0] desk-grid border border-[#D5DBE4] min-h-[348px] py-6 px-3 flex items-center justify-center overflow-hidden select-none ${
+            isDraggingPeer ? "cursor-grabbing" : ""
+          }`}
+        >
           <div className="relative z-10 grid grid-cols-3 grid-rows-3 gap-3 items-center justify-items-center w-full max-w-[600px]">
             {/* Top Slot */}
-            <div className="col-start-2 row-start-1">
+            <div className="col-start-2 row-start-1 w-full flex justify-center">
               <EdgeSlot
                 dir="top"
                 dirLabel={t.layout.dirLabels.top}
                 active={currentPlacement.edge === "top"}
+                isDragOrigin={isDraggingPeer && currentPlacement.edge === "top"}
+                isDropTarget={dragHoverEdge === "top"}
                 peerName={activePeerName}
                 peerOs={activePeerOs}
                 peerDisplays={peerDisplays}
@@ -180,15 +265,20 @@ export const DisplayLayoutEditor: React.FC<DisplayLayoutEditorProps> = ({
                 t={t}
                 onSelect={() => patchPlacement({ edge: "top" })}
                 onSelectPeerMonitor={(id) => patchPlacement({ target_display_id: id })}
+                onPointerDown={handlePeerPointerDown}
+                onPointerMove={handlePeerPointerMove}
+                onPointerUp={handlePeerPointerUp}
               />
             </div>
 
             {/* Left Slot */}
-            <div className="col-start-1 row-start-2">
+            <div className="col-start-1 row-start-2 w-full flex justify-center">
               <EdgeSlot
                 dir="left"
                 dirLabel={t.layout.dirLabels.left}
                 active={currentPlacement.edge === "left"}
+                isDragOrigin={isDraggingPeer && currentPlacement.edge === "left"}
+                isDropTarget={dragHoverEdge === "left"}
                 peerName={activePeerName}
                 peerOs={activePeerOs}
                 peerDisplays={peerDisplays}
@@ -196,17 +286,20 @@ export const DisplayLayoutEditor: React.FC<DisplayLayoutEditorProps> = ({
                 t={t}
                 onSelect={() => patchPlacement({ edge: "left" })}
                 onSelectPeerMonitor={(id) => patchPlacement({ target_display_id: id })}
+                onPointerDown={handlePeerPointerDown}
+                onPointerMove={handlePeerPointerMove}
+                onPointerUp={handlePeerPointerUp}
               />
             </div>
 
-            {/* Center: Local Computer with multi-monitor mini diagram */}
+            {/* Center: Local Computer with dark glass bezel */}
             <div className="col-start-2 row-start-2 w-full flex justify-center">
-              <div className="w-full max-w-[184px] min-h-24 rounded-2xl bg-gradient-to-br from-blue-600 to-indigo-600 text-white shadow-lg border-2 border-white flex flex-col items-center justify-center p-2.5 gap-1.5">
+              <div className="w-full max-w-[184px] min-h-24 rounded-xl display-bezel text-white ring-2 ring-[#1E4BFF] ring-offset-2 ring-offset-[#E5E9F0] flex flex-col items-center justify-center p-3 gap-1.5">
                 <div className="flex items-center gap-1.5">
                   {profile.os === "macos" ? (
-                    <Laptop className="w-4 h-4 text-white/90" />
+                    <Laptop className="w-4 h-4 text-[#4F74FF]" />
                   ) : (
-                    <Monitor className="w-4 h-4 text-white/90" />
+                    <Monitor className="w-4 h-4 text-[#4F74FF]" />
                   )}
                   <span className="text-xs font-semibold truncate max-w-[140px]">
                     {profile.name}
@@ -220,20 +313,21 @@ export const DisplayLayoutEditor: React.FC<DisplayLayoutEditorProps> = ({
                     onSelect={(id) => patchPlacement({ local_display_id: id })}
                   />
                 ) : (
-                  <span className="text-[10px] text-blue-100">
-                    {t.layout.thisDevice} ({localDisplays[0]?.width ?? 1920}×
-                    {localDisplays[0]?.height ?? 1080})
+                  <span className="font-mono-code text-[10px] text-slate-400">
+                    {localDisplays[0]?.width ?? 1920}×{localDisplays[0]?.height ?? 1080}
                   </span>
                 )}
               </div>
             </div>
 
             {/* Right Slot */}
-            <div className="col-start-3 row-start-2">
+            <div className="col-start-3 row-start-2 w-full flex justify-center">
               <EdgeSlot
                 dir="right"
                 dirLabel={t.layout.dirLabels.right}
                 active={currentPlacement.edge === "right"}
+                isDragOrigin={isDraggingPeer && currentPlacement.edge === "right"}
+                isDropTarget={dragHoverEdge === "right"}
                 peerName={activePeerName}
                 peerOs={activePeerOs}
                 peerDisplays={peerDisplays}
@@ -241,15 +335,20 @@ export const DisplayLayoutEditor: React.FC<DisplayLayoutEditorProps> = ({
                 t={t}
                 onSelect={() => patchPlacement({ edge: "right" })}
                 onSelectPeerMonitor={(id) => patchPlacement({ target_display_id: id })}
+                onPointerDown={handlePeerPointerDown}
+                onPointerMove={handlePeerPointerMove}
+                onPointerUp={handlePeerPointerUp}
               />
             </div>
 
             {/* Bottom Slot */}
-            <div className="col-start-2 row-start-3">
+            <div className="col-start-2 row-start-3 w-full flex justify-center">
               <EdgeSlot
                 dir="bottom"
                 dirLabel={t.layout.dirLabels.bottom}
                 active={currentPlacement.edge === "bottom"}
+                isDragOrigin={isDraggingPeer && currentPlacement.edge === "bottom"}
+                isDropTarget={dragHoverEdge === "bottom"}
                 peerName={activePeerName}
                 peerOs={activePeerOs}
                 peerDisplays={peerDisplays}
@@ -257,9 +356,38 @@ export const DisplayLayoutEditor: React.FC<DisplayLayoutEditorProps> = ({
                 t={t}
                 onSelect={() => patchPlacement({ edge: "bottom" })}
                 onSelectPeerMonitor={(id) => patchPlacement({ target_display_id: id })}
+                onPointerDown={handlePeerPointerDown}
+                onPointerMove={handlePeerPointerMove}
+                onPointerUp={handlePeerPointerUp}
               />
             </div>
           </div>
+
+          {/* Floating Drag Preview Ghost following cursor smoothly */}
+          {isDraggingPeer && dragState && (
+            <div
+              style={{
+                left: dragState.x,
+                top: dragState.y,
+                transform: "translate(-50%, -50%) scale(1.04)",
+              }}
+              className="pointer-events-none absolute z-30 w-[184px] min-h-24 rounded-xl bg-white/95 border-2 border-[#1E4BFF] shadow-2xl flex flex-col items-center justify-center p-3 gap-1"
+            >
+              <div className="flex items-center gap-1.5">
+                {activePeerOs === "macos" ? (
+                  <Laptop className="w-4 h-4 text-[#1E4BFF] shrink-0" />
+                ) : (
+                  <Monitor className="w-4 h-4 text-[#1E4BFF] shrink-0" />
+                )}
+                <span className="text-xs font-bold text-[#12161F] truncate max-w-[130px]">
+                  {activePeerName}
+                </span>
+              </div>
+              <span className="text-[10.5px] font-semibold text-[#1E4BFF]">
+                {t.layout.dirLabels[dragState.hoverEdge]}
+              </span>
+            </div>
+          )}
         </div>
 
         {/* Multi-Monitor Target Mapping Card */}
@@ -523,6 +651,8 @@ const EdgeSlot: React.FC<{
   dir: EdgeDirection;
   dirLabel: string;
   active: boolean;
+  isDragOrigin: boolean;
+  isDropTarget: boolean;
   peerName: string;
   peerOs: string;
   peerDisplays: DisplayInfo[];
@@ -530,9 +660,14 @@ const EdgeSlot: React.FC<{
   t: Translations;
   onSelect: () => void;
   onSelectPeerMonitor: (id: number) => void;
+  onPointerDown: (e: React.PointerEvent) => void;
+  onPointerMove: (e: React.PointerEvent) => void;
+  onPointerUp: (e: React.PointerEvent) => void;
 }> = ({
   dirLabel,
   active,
+  isDragOrigin,
+  isDropTarget,
   peerName,
   peerOs,
   peerDisplays,
@@ -540,20 +675,31 @@ const EdgeSlot: React.FC<{
   t,
   onSelect,
   onSelectPeerMonitor,
+  onPointerDown,
+  onPointerMove,
+  onPointerUp,
 }) => {
   if (active) {
     return (
       <div
-        onClick={onSelect}
-        className="w-full max-w-[184px] min-h-24 rounded-2xl bg-white border-2 border-blue-500 shadow-md flex flex-col items-center justify-center p-2.5 gap-1 cursor-pointer transition hover:scale-[1.01]"
+        onPointerDown={onPointerDown}
+        onPointerMove={onPointerMove}
+        onPointerUp={onPointerUp}
+        onPointerCancel={onPointerUp}
+        className={`w-full max-w-[184px] min-h-24 rounded-xl bg-white border-2 flex flex-col items-center justify-center p-2.5 gap-1 cursor-grab active:cursor-grabbing touch-none transition ${
+          isDragOrigin
+            ? "opacity-35 border-dashed border-[#1E4BFF]"
+            : "border-[#1E4BFF] shadow-sm hover:border-[#143CE0]"
+        }`}
       >
+        <GripHorizontal className="w-4 h-3 text-[#94A3B8]" />
         <div className="flex items-center gap-1.5">
           {peerOs === "macos" ? (
-            <Laptop className="w-4 h-4 text-blue-600 shrink-0" />
+            <Laptop className="w-4 h-4 text-[#1E4BFF] shrink-0" />
           ) : (
-            <Monitor className="w-4 h-4 text-blue-600 shrink-0" />
+            <Monitor className="w-4 h-4 text-[#1E4BFF] shrink-0" />
           )}
-          <span className="text-xs font-semibold text-slate-900 truncate max-w-[130px]">
+          <span className="text-xs font-bold text-[#12161F] truncate max-w-[130px]">
             {peerName}
           </span>
         </div>
@@ -565,7 +711,7 @@ const EdgeSlot: React.FC<{
             onSelect={onSelectPeerMonitor}
           />
         ) : (
-          <span className="text-[10px] text-blue-600 font-medium">
+          <span className="text-[10px] text-[#1E4BFF] font-semibold">
             {t.layout.snapped(dirLabel)}
           </span>
         )}
@@ -576,7 +722,11 @@ const EdgeSlot: React.FC<{
   return (
     <button
       onClick={onSelect}
-      className="w-full max-w-[164px] h-20 rounded-2xl border-2 border-dashed border-slate-300/90 hover:border-blue-400 hover:bg-blue-50/50 text-slate-400 hover:text-blue-600 flex flex-col items-center justify-center text-xs font-medium transition cursor-pointer px-2"
+      className={`w-full max-w-[164px] h-20 rounded-xl border-2 border-dashed flex flex-col items-center justify-center text-xs font-semibold transition cursor-pointer px-2 ${
+        isDropTarget
+          ? "border-[#1E4BFF] bg-[#1E4BFF]/12 text-[#1E4BFF] scale-[1.03]"
+          : "border-[#BDC6D4] bg-white/45 hover:border-[#1E4BFF] hover:bg-[#EEF2FF]/70 text-[#647084] hover:text-[#1E4BFF]"
+      }`}
     >
       <span>{t.layout.placeHere(dirLabel)}</span>
     </button>

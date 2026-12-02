@@ -84,37 +84,37 @@ export function transportBadgeStyle(transport: string): {
     case "usb_direct":
       return {
         label: "USB / Thunderbolt Direct",
-        className: "bg-emerald-50 text-emerald-700 border-emerald-200",
+        className: "bg-[#ECFDF5] text-[#047857] border-[#A7F3D0]",
         isWired: true,
       };
     case "ethernet":
       return {
         label: "Wired Ethernet",
-        className: "bg-emerald-50 text-emerald-700 border-emerald-200",
+        className: "bg-[#ECFDF5] text-[#047857] border-[#A7F3D0]",
         isWired: true,
       };
     case "wifi":
       return {
         label: "Wi-Fi",
-        className: "bg-blue-50 text-blue-700 border-blue-200",
+        className: "bg-[#EEF2FF] text-[#1E4BFF] border-[#C7D2FE]",
         isWired: false,
       };
     case "vpn":
       return {
         label: "VPN / Mesh",
-        className: "bg-violet-50 text-violet-700 border-violet-200",
+        className: "bg-[#F5F3FF] text-[#6D28D9] border-[#DDD6FE]",
         isWired: false,
       };
     case "relay":
       return {
         label: "Cloud Relay (E2EE)",
-        className: "bg-amber-50 text-amber-700 border-amber-200",
+        className: "bg-[#FFFBEB] text-[#B45309] border-[#FDE68A]",
         isWired: false,
       };
     default:
       return {
         label: "LAN",
-        className: "bg-slate-100 text-slate-700 border-slate-200",
+        className: "bg-[#F1F5F9] text-[#475569] border-[#CBD5E1]",
         isWired: false,
       };
   }

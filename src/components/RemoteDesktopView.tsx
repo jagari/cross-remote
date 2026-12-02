@@ -376,36 +376,36 @@ export const RemoteDesktopView: React.FC<RemoteDesktopViewProps> = ({
 
       {/* Stream Viewport */}
       <div
-        className={`relative flex-1 rounded-2xl bg-[#0B0F19] border border-slate-800 ${
+        className={`relative flex-1 rounded-xl display-bezel ${
           scaleMode === "fit" ? "overflow-hidden" : "overflow-auto"
-        } flex items-center justify-center min-h-[420px]`}
+        } flex items-center justify-center min-h-[440px]`}
       >
-        <div className="absolute top-3 left-3 z-20 flex items-center gap-2.5 px-3 py-1.5 rounded-full bg-slate-900/75 backdrop-blur-md border border-white/10 text-[11px] text-slate-200 font-mono-code pointer-events-none">
-          <span className="flex items-center gap-1">
+        <div className="absolute top-3 left-3 z-20 flex items-center gap-2.5 px-3 py-1.5 rounded-lg bg-[#0F141D]/85 backdrop-blur-md border border-white/12 text-[11px] text-slate-200 font-mono-code pointer-events-none">
+          <span className="flex items-center gap-1.5 font-sans font-semibold text-white">
             {session.is_wired ? (
-              <Cable className="w-3.5 h-3.5 text-emerald-400" />
+              <Cable className="w-3.5 h-3.5 text-[#34D399]" />
             ) : (
-              <Wifi className="w-3.5 h-3.5 text-sky-400" />
+              <Wifi className="w-3.5 h-3.5 text-[#60A5FA]" />
             )}
             {session.peer.name}
           </span>
-          <span className="text-slate-500">|</span>
+          <span className="text-white/20">|</span>
           <span>{fps} FPS</span>
           {kbps > 0 && (
             <>
-              <span className="text-slate-500">|</span>
+              <span className="text-white/20">|</span>
               <span>{(kbps / 1000).toFixed(1)} Mbps</span>
             </>
           )}
           {session.rtt_ms !== null && (
             <>
-              <span className="text-slate-500">|</span>
+              <span className="text-white/20">|</span>
               <span>{session.rtt_ms} ms</span>
             </>
           )}
           {resolution && (
             <>
-              <span className="text-slate-500">|</span>
+              <span className="text-white/20">|</span>
               <span>
                 {resolution.w}×{resolution.h}
               </span>
@@ -413,22 +413,24 @@ export const RemoteDesktopView: React.FC<RemoteDesktopViewProps> = ({
           )}
           {captureFocused && (
             <>
-              <span className="text-slate-500">|</span>
-              <span className="text-emerald-400">{t.remote.keyboardActive}</span>
+              <span className="text-white/20">|</span>
+              <span className="text-[#34D399] font-sans font-semibold">
+                {t.remote.keyboardActive}
+              </span>
             </>
           )}
         </div>
 
         {!session.remote_desktop_active ? (
           <div className="text-center space-y-3 p-8">
-            <Monitor className="w-12 h-12 text-slate-600 mx-auto" />
-            <p className="text-sm font-medium text-slate-300">
+            <Monitor className="w-11 h-11 text-slate-500 mx-auto" />
+            <p className="text-sm font-semibold text-slate-200">
               {t.remote.readyToStream(session.peer.name)}
             </p>
-            <p className="text-xs text-slate-500 max-w-sm">{t.remote.readyDesc}</p>
+            <p className="text-xs text-slate-400 max-w-sm">{t.remote.readyDesc}</p>
             <button
               onClick={() => onStart(cfg)}
-              className="px-5 py-2.5 rounded-xl bg-blue-600 hover:bg-blue-500 text-white text-xs font-semibold transition cursor-pointer"
+              className="px-5 py-2.5 rounded-lg bg-[#1E4BFF] hover:bg-[#143CE0] text-white text-xs font-semibold transition-colors cursor-pointer"
             >
               {t.remote.startRemoteBtn}
             </button>

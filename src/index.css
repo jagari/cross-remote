@@ -2,16 +2,24 @@
 
 @layer base {
   :root {
-    --font-sans: "Inter", -apple-system, BlinkMacSystemFont, "SF Pro Display", "Segoe UI", Roboto, sans-serif;
+    --font-sans: "Pretendard Variable", "Pretendard", "Plus Jakarta Sans", -apple-system, BlinkMacSystemFont, "Apple SD Gothic Neo", "Segoe UI", sans-serif;
+    --font-display: "Plus Jakarta Sans", "Pretendard Variable", "Pretendard", -apple-system, BlinkMacSystemFont, sans-serif;
     --font-mono: "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, monospace;
-    --color-canvas: #f5f5f7;
-    --color-surface: #ffffff;
-    --color-border: rgba(15, 23, 42, 0.08);
-    --color-primary: #3b82f6;
-    --color-primary-hover: #2563eb;
-    --color-success: #16a34a;
-    --color-warning: #d97706;
-    --color-danger: #dc2626;
+
+    /* Machined Desk Console Palette */
+    --bg-desk: #eef1f5;
+    --surface-plate: #ffffff;
+    --surface-well: #e5e9f0;
+    --surface-screen: #0f141d;
+    --border-hairline: #d5dbe4;
+    --border-subtle: #e3e7ee;
+    --ink-primary: #12161f;
+    --ink-secondary: #4b5566;
+    --signal-cobalt: #1e4bff;
+    --signal-cobalt-hover: #143ce0;
+    --signal-live: #0d9f6e;
+    --signal-warn: #d97706;
+    --signal-danger: #dc2626;
   }
 
   html,
@@ -21,9 +29,12 @@
     width: 100%;
     overflow: hidden;
     font-family: var(--font-sans);
-    background-color: var(--color-canvas);
-    color: #111827;
+    background-color: var(--bg-desk);
+    color: var(--ink-primary);
     user-select: none;
+    word-break: keep-all;
+    overflow-wrap: break-word;
+    font-feature-settings: "cv02", "cv03", "cv04", "cv11";
   }
 
   input,
@@ -34,8 +45,17 @@
   }
 }
 
+.font-display {
+  font-family: var(--font-display);
+}
+
 .font-mono-code {
   font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
+}
+
+.tabular-nums {
+  font-variant-numeric: tabular-nums;
 }
 
 .scroll-stable {
@@ -44,19 +64,69 @@
   scrollbar-gutter: stable;
 }
 
+/* Primary instrument faceplate — crisp hairline, zero mushy SaaS shadow */
+.console-plate,
 .apple-card {
-  background: var(--color-surface);
-  border: 1px solid var(--color-border);
-  border-radius: 16px;
-  box-shadow:
-    0 1px 2px rgba(15, 23, 42, 0.03),
-    0 4px 16px rgba(15, 23, 42, 0.03);
+  background: var(--surface-plate);
+  border: 1px solid var(--border-hairline);
+  border-radius: 12px;
+}
+
+/* Recessed desk well — used for spatial stage & segmented rails */
+.console-well {
+  background: var(--surface-well);
+  border: 1px solid var(--border-hairline);
+  border-radius: 12px;
+}
+
+/* Physical display bezel — strictly for actual screen representations */
+.display-bezel {
+  background: var(--surface-screen);
+  border: 1px solid #232b3a;
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.08);
 }
 
 .apple-glass {
-  background: rgba(255, 255, 255, 0.78);
-  backdrop-filter: blur(18px);
-  -webkit-backdrop-filter: blur(18px);
+  background: rgba(255, 255, 255, 0.88);
+  backdrop-filter: blur(14px);
+  -webkit-backdrop-filter: blur(14px);
+}
+
+/* Subtle architectural grid for spatial desk stage */
+.desk-grid {
+  background-image:
+    linear-gradient(to right, rgba(18, 22, 31, 0.045) 1px, transparent 1px),
+    linear-gradient(to bottom, rgba(18, 22, 31, 0.045) 1px, transparent 1px);
+  background-size: 24px 24px;
+}
+
+/* Single purposeful signal pulse on the active bridge wire */
+@keyframes bridgeSignalFlow {
+  0% {
+    background-position: 0% 50%;
+  }
+  100% {
+    background-position: 200% 50%;
+  }
+}
+
+.bridge-wire-live {
+  background: linear-gradient(
+    90deg,
+    #0d9f6e 0%,
+    #34d399 25%,
+    #1e4bff 50%,
+    #34d399 75%,
+    #0d9f6e 100%
+  );
+  background-size: 200% 100%;
+  animation: bridgeSignalFlow 2.6s linear infinite;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .bridge-wire-live {
+    animation: none;
+  }
 }
 
 /* Subtle custom scrollbars */
@@ -68,9 +138,9 @@
   background: transparent;
 }
 ::-webkit-scrollbar-thumb {
-  background: rgba(15, 23, 42, 0.14);
+  background: rgba(18, 22, 31, 0.16);
   border-radius: 999px;
 }
 ::-webkit-scrollbar-thumb:hover {
-  background: rgba(15, 23, 42, 0.28);
+  background: rgba(18, 22, 31, 0.3);
 }

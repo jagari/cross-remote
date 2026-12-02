@@ -97,16 +97,16 @@ export const SettingsPanel: React.FC<SettingsPanelProps> = ({
     <div className="space-y-6 max-w-4xl mx-auto">
       <div className="flex flex-wrap items-end justify-between gap-3">
         <div>
-          <h2 className="text-2xl font-semibold tracking-tight text-slate-900">
+          <h2 className="font-display text-[22px] font-bold tracking-tight text-[#12161F]">
             {t.settings.title}
           </h2>
-          <p className="text-sm text-slate-500 mt-1">{t.settings.subtitle}</p>
+          <p className="text-[13px] text-[#4B5566] mt-0.5">{t.settings.subtitle}</p>
         </div>
         <button
           onClick={onReplayOnboarding}
-          className="px-3.5 py-2 rounded-xl border border-slate-200 bg-white hover:bg-slate-50 text-xs font-semibold text-slate-700 flex items-center gap-1.5 transition cursor-pointer"
+          className="px-3.5 py-2 rounded-lg border border-[#D5DBE4] bg-white hover:bg-[#F5F7FA] text-xs font-semibold text-[#12161F] flex items-center gap-1.5 transition-colors cursor-pointer"
         >
-          <Sparkles className="w-3.5 h-3.5 text-blue-600" />
+          <Sparkles className="w-3.5 h-3.5 text-[#1E4BFF]" />
           {t.settings.replayTutorialBtn}
         </button>
       </div>
@@ -291,6 +291,13 @@ export const SettingsPanel: React.FC<SettingsPanelProps> = ({
           description={t.settings.showTrayIconDesc}
           checked={config.show_tray_icon ?? true}
           onChange={(v) => onUpdateConfig({ ...config, show_tray_icon: v })}
+        />
+
+        <ToggleRow
+          title={t.settings.showTrayTrafficTitle}
+          description={t.settings.showTrayTrafficDesc}
+          checked={config.show_tray_traffic ?? true}
+          onChange={(v) => onUpdateConfig({ ...config, show_tray_traffic: v })}
         />
 
         <ToggleRow

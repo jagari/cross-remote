@@ -57,16 +57,16 @@ export const DiagnosticsPanel: React.FC<DiagnosticsPanelProps> = ({ t }) => {
     <div className="space-y-6 max-w-5xl mx-auto">
       <div className="flex flex-wrap items-end justify-between gap-3">
         <div>
-          <h2 className="text-2xl font-semibold tracking-tight text-slate-900">
+          <h2 className="font-display text-[22px] font-bold tracking-tight text-[#12161F]">
             {t.diagnostics.title}
           </h2>
-          <p className="text-sm text-slate-500 mt-1">{t.diagnostics.subtitle}</p>
+          <p className="text-[13px] text-[#4B5566] mt-0.5">{t.diagnostics.subtitle}</p>
         </div>
 
         <div className="flex items-center gap-2">
           <button
             onClick={load}
-            className="px-3 py-2 rounded-xl border border-slate-200 bg-white hover:bg-slate-50 text-xs font-semibold text-slate-700 flex items-center gap-1.5 cursor-pointer"
+            className="px-3 py-2 rounded-lg border border-[#D5DBE4] bg-white hover:bg-[#F5F7FA] text-xs font-semibold text-[#4B5566] flex items-center gap-1.5 cursor-pointer"
           >
             <RefreshCw className="w-3.5 h-3.5" />
             {t.diagnostics.refresh}
@@ -74,7 +74,7 @@ export const DiagnosticsPanel: React.FC<DiagnosticsPanelProps> = ({ t }) => {
           <button
             disabled={!report}
             onClick={copyReport}
-            className="px-3.5 py-2 rounded-xl bg-slate-900 hover:bg-slate-800 disabled:opacity-40 text-white text-xs font-semibold flex items-center gap-1.5 cursor-pointer"
+            className="px-3.5 py-2 rounded-lg bg-[#12161F] hover:bg-[#232B3A] disabled:opacity-40 text-white text-xs font-semibold flex items-center gap-1.5 cursor-pointer"
           >
             {copied ? <Check className="w-3.5 h-3.5 text-emerald-400" /> : <Copy className="w-3.5 h-3.5" />}
             {copied ? t.diagnostics.copied : t.diagnostics.copyReport}
