@@ -136,7 +136,7 @@ export function App() {
   const [inboundPairing, setInboundPairing] = useState<PairingPrompt | null>(null);
   const [outboundPin, setOutboundPin] = useState<OutboundPinEvent | null>(null);
 
-  const [appVersion, setAppVersion] = useState("0.5.0");
+  const [appVersion, setAppVersion] = useState("0.5.1");
   const [updateInfo, setUpdateInfo] = useState<UpdateInfo | null>(null);
   const [updateBannerDismissed, setUpdateBannerDismissed] = useState(false);
   const [updateProgress, setUpdateProgress] = useState<UpdateProgress | null>(null);

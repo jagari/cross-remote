@@ -43,12 +43,14 @@ async fn smart_connector_prioritizes_wired_and_completes_e2ee_session() {
             port: 24800,
             transport: LinkTransport::Wifi,
             last_seen_ms: 999,
+            verified_reachable: false,
         },
         DiscoveredEndpoint {
             ip: "127.0.0.1".into(),
             port,
             transport: LinkTransport::UsbDirect,
             last_seen_ms: 100,
+            verified_reachable: true,
         },
     ];
 

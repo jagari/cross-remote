@@ -13,6 +13,7 @@ use tracing::{debug, trace, warn};
 use crate::protocol::{DeviceProfile, LinkTransport, OsType, PROTOCOL_VERSION};
 
 const BEACON_MAGIC: &str = "CROSS_REMOTE_BEACON_V1";
+const REVERSE_CONNECT_MAGIC: &str = "CROSS_REMOTE_REV_V1";
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LocalInterfaceInfo {
@@ -28,6 +29,9 @@ pub struct DiscoveredEndpoint {
     pub port: u16,
     pub transport: LinkTransport,
     pub last_seen_ms: u64,
+    /// True when we directly received a UDP packet from this IP on the local network.
+    #[serde(default)]
+    pub verified_reachable: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -46,14 +50,14 @@ impl DiscoveredPeer {
     pub fn best_endpoint(&self) -> Option<&DiscoveredEndpoint> {
         self.endpoints
             .iter()
-            .max_by_key(|ep| (ep.transport.priority(), ep.last_seen_ms))
+            .max_by_key(|ep| (ep.verified_reachable, ep.transport.priority(), ep.last_seen_ms))
     }
 
     pub fn sort_endpoints(&mut self) {
         self.endpoints.sort_by(|a, b| {
-            b.transport
-                .priority()
-                .cmp(&a.transport.priority())
+            b.verified_reachable
+                .cmp(&a.verified_reachable)
+                .then_with(|| b.transport.priority().cmp(&a.transport.priority()))
                 .then_with(|| b.last_seen_ms.cmp(&a.last_seen_ms))
         });
         if let Some(best) = self.endpoints.first() {
@@ -75,6 +79,26 @@ struct DiscoveryBeacon {
     advertised_addrs: Vec<(String, LinkTransport)>,
 }
 
+/// UDP signaling packet sent when a direct TCP connect fails (e.g., Windows Firewall blocking
+/// inbound TCP on Public/school Wi-Fi). Prompts the peer to initiate an outbound TCP connection
+/// back while preserving full E2EE + 6-digit SAS PIN user consent.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ReverseConnectRequest {
+    pub magic: String,
+    pub requester_device_id: String,
+    pub requester_name: String,
+    pub requester_public_key_b64: String,
+    pub target_device_id: String,
+    pub control_port: u16,
+    pub endpoints: Vec<(String, LinkTransport)>,
+}
+
+#[derive(Debug, Clone)]
+pub struct IncomingReverseConnect {
+    pub request: ReverseConnectRequest,
+    pub source_ip: IpAddr,
+}
+
 pub fn now_ms() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -82,16 +106,53 @@ pub fn now_ms() -> u64 {
         .as_millis() as u64
 }
 
+/// Returns true for virtual, hypervisor, container, Bluetooth, or internal OS interfaces
+/// (e.g. Windows `vEthernet (WSL)`, Hyper-V, VirtualBox, VMware, Docker, macOS `awdl0`/`llw0`)
+/// that are NOT reachable by another physical computer on the LAN and must not hijack
+/// wired transport priority.
+pub fn is_virtual_or_internal_interface(name: &str, ip: Ipv4Addr) -> bool {
+    if ip.is_loopback() || ip.is_unspecified() || ip.is_multicast() {
+        return true;
+    }
+
+    let lower = name.to_ascii_lowercase();
+    lower.contains("vethernet")
+        || lower.contains("hyper-v")
+        || lower.contains("wsl")
+        || lower.contains("vmware")
+        || lower.contains("vmnet")
+        || lower.contains("virtualbox")
+        || lower.contains("vbox")
+        || lower.contains("docker")
+        || lower.contains("podman")
+        || lower.starts_with("br-")
+        || lower.starts_with("virbr")
+        || lower.starts_with("cni")
+        || lower.contains("flannel")
+        || lower.contains("bluetooth")
+        || lower.starts_with("bnep")
+        || lower.contains("npcap")
+        || lower.contains("teredo")
+        || lower.contains("isatap")
+        || lower.contains("pseudo")
+        || lower.contains("loopback")
+        || lower.starts_with("awdl")
+        || lower.starts_with("llw")
+        || lower.starts_with("anpi")
+        || lower.starts_with("ap1")
+        || lower.starts_with("stf")
+        || lower.starts_with("gif")
+}
+
 /// Classifies a local network interface into USB/Thunderbolt Direct, Wired Ethernet,
 /// Wi-Fi, or VPN/Mesh so wired links are always prioritized over wireless.
 pub fn classify_interface(name: &str, ip: Ipv4Addr) -> LinkTransport {
+    if is_virtual_or_internal_interface(name, ip) {
+        return LinkTransport::Unknown;
+    }
+
     let lower = name.to_ascii_lowercase();
     let octets = ip.octets();
-
-    // Link-local 169.254.0.0/16 is typically direct USB-C / Thunderbolt / Ethernet cable without DHCP
-    if octets[0] == 169 && octets[1] == 254 {
-        return LinkTransport::UsbDirect;
-    }
 
     // Explicit USB / Thunderbolt / Bridge interfaces
     if lower.contains("bridge")
@@ -102,6 +163,11 @@ pub fn classify_interface(name: &str, ip: Ipv4Addr) -> LinkTransport {
         || lower.contains("cdc")
         || lower.contains("ipheth")
     {
+        return LinkTransport::UsbDirect;
+    }
+
+    // Link-local 169.254.0.0/16 is typically direct USB-C / Thunderbolt / Ethernet cable without DHCP
+    if octets[0] == 169 && octets[1] == 254 {
         return LinkTransport::UsbDirect;
     }
 
@@ -159,7 +225,7 @@ pub fn classify_interface(name: &str, ip: Ipv4Addr) -> LinkTransport {
     LinkTransport::Unknown
 }
 
-/// Enumerates all active non-loopback IPv4 interfaces with their subnet broadcast address.
+/// Enumerates all active non-loopback, non-virtual IPv4 interfaces with their subnet broadcast address.
 pub fn list_local_interfaces() -> Vec<LocalInterfaceInfo> {
     let Ok(ifaces) = if_addrs::get_if_addrs() else {
         return Vec::new();
@@ -172,6 +238,9 @@ pub fn list_local_interfaces() -> Vec<LocalInterfaceInfo> {
         }
         if let if_addrs::IfAddr::V4(v4) = iface.addr {
             let ip = v4.ip;
+            if is_virtual_or_internal_interface(&iface.name, ip) {
+                continue;
+            }
             let mask = v4.netmask;
             let bcast = v4.broadcast.unwrap_or_else(|| {
                 let ip_u32 = u32::from(ip);
@@ -211,7 +280,11 @@ fn create_reusable_udp_socket(port: u16) -> Result<UdpSocket> {
 pub struct DiscoveryService {
     peers: Arc<RwLock<HashMap<String, DiscoveredPeer>>>,
     updates_tx: broadcast::Sender<Vec<DiscoveredPeer>>,
+    reverse_req_tx: broadcast::Sender<IncomingReverseConnect>,
     low_power_mode: Arc<AtomicBool>,
+    socket: Arc<UdpSocket>,
+    local_profile: Arc<RwLock<DeviceProfile>>,
+    discovery_port: u16,
 }
 
 impl DiscoveryService {
@@ -222,6 +295,7 @@ impl DiscoveryService {
     pub fn start(local_profile: Arc<RwLock<DeviceProfile>>, discovery_port: u16) -> Result<Self> {
         let peers = Arc::new(RwLock::new(HashMap::<String, DiscoveredPeer>::new()));
         let (updates_tx, _) = broadcast::channel(32);
+        let (reverse_req_tx, _) = broadcast::channel(16);
         let low_power_mode = Arc::new(AtomicBool::new(false));
 
         let socket = Arc::new(create_reusable_udp_socket(discovery_port)?);
@@ -276,18 +350,39 @@ impl DiscoveryService {
             });
         }
 
-        // Receiver task: listens for beacons and merges multi-homed endpoints per peer
+        // Receiver task: listens for beacons AND reverse-connect signaling packets
         {
             let sock = socket.clone();
             let peers_map = peers.clone();
             let profile_lock = local_profile.clone();
             let tx = updates_tx.clone();
+            let rev_tx = reverse_req_tx.clone();
             tokio::spawn(async move {
                 let mut buf = vec![0u8; 4096];
                 loop {
                     match sock.recv_from(&mut buf).await {
                         Ok((len, src_addr)) => {
-                            let Ok(beacon) = serde_json::from_slice::<DiscoveryBeacon>(&buf[..len]) else {
+                            let slice = &buf[..len];
+
+                            // Check for reverse-connect signaling packet first if not a beacon
+                            if let Ok(req) = serde_json::from_slice::<ReverseConnectRequest>(slice) {
+                                if req.magic == REVERSE_CONNECT_MAGIC {
+                                    let my_id = profile_lock.read().await.device_id.clone();
+                                    if req.target_device_id == my_id && req.requester_device_id != my_id {
+                                        debug!(
+                                            "Received ReverseConnectRequest from {} ({}) via {}",
+                                            req.requester_name, req.requester_device_id, src_addr.ip()
+                                        );
+                                        let _ = rev_tx.send(IncomingReverseConnect {
+                                            request: req,
+                                            source_ip: src_addr.ip(),
+                                        });
+                                    }
+                                    continue;
+                                }
+                            }
+
+                            let Ok(beacon) = serde_json::from_slice::<DiscoveryBeacon>(slice) else {
                                 continue;
                             };
                             if beacon.magic != BEACON_MAGIC {
@@ -334,12 +429,27 @@ impl DiscoveryService {
                             entry.public_key_b64 = beacon.public_key_b64;
                             entry.last_seen_ms = ts;
 
-                            // Upsert source IP endpoint
-                            upsert_endpoint(&mut entry.endpoints, src_ip, beacon.control_port, inferred_transport, ts);
+                            // Upsert directly-observed source IP endpoint (verified_reachable = true)
+                            upsert_endpoint(
+                                &mut entry.endpoints,
+                                src_ip.clone(),
+                                beacon.control_port,
+                                inferred_transport,
+                                ts,
+                                true,
+                            );
 
-                            // Also register any additional advertised addresses (e.g. wired NICs)
+                            // Also register any additional advertised addresses (not yet verified via direct UDP)
                             for (adv_ip, adv_transport) in beacon.advertised_addrs {
-                                upsert_endpoint(&mut entry.endpoints, adv_ip, beacon.control_port, adv_transport, ts);
+                                let is_src = adv_ip == src_ip;
+                                upsert_endpoint(
+                                    &mut entry.endpoints,
+                                    adv_ip,
+                                    beacon.control_port,
+                                    adv_transport,
+                                    ts,
+                                    is_src,
+                                );
                             }
 
                             // Prune stale endpoints (> 18s to accommodate low-power 5s beacons)
@@ -381,8 +491,60 @@ impl DiscoveryService {
         Ok(Self {
             peers,
             updates_tx,
+            reverse_req_tx,
             low_power_mode,
+            socket,
+            local_profile,
+            discovery_port,
         })
+    }
+
+    /// Sends a UDP reverse-connect request to `target_device_id` (both unicast to known peer IPs
+    /// and subnet broadcast) so peers behind an inbound Windows Firewall on Public Wi-Fi can
+    /// establish an outbound TCP connection back to us.
+    pub async fn send_reverse_connect_request(
+        &self,
+        target_device_id: &str,
+        target_ips: &[String],
+    ) -> Result<()> {
+        let profile = self.local_profile.read().await.clone();
+        let ifaces = list_local_interfaces();
+        let endpoints: Vec<(String, LinkTransport)> = ifaces
+            .iter()
+            .map(|i| (i.ip.to_string(), i.transport))
+            .collect();
+
+        let req = ReverseConnectRequest {
+            magic: REVERSE_CONNECT_MAGIC.to_string(),
+            requester_device_id: profile.device_id,
+            requester_name: profile.name,
+            requester_public_key_b64: profile.public_key_b64,
+            target_device_id: target_device_id.to_string(),
+            control_port: profile.control_port,
+            endpoints,
+        };
+        let bytes = serde_json::to_vec(&req)?;
+
+        // Send twice (200ms apart) in case a single UDP datagram is dropped on busy Wi-Fi
+        for attempt in 0..2 {
+            if attempt > 0 {
+                tokio::time::sleep(Duration::from_millis(200)).await;
+            }
+            for ip_str in target_ips {
+                if let Ok(ip) = ip_str.parse::<IpAddr>() {
+                    let target = SocketAddr::new(ip, self.discovery_port);
+                    let _ = self.socket.send_to(&bytes, target).await;
+                }
+            }
+            let global_bcast =
+                SocketAddr::new(IpAddr::V4(Ipv4Addr::BROADCAST), self.discovery_port);
+            let _ = self.socket.send_to(&bytes, global_bcast).await;
+            for iface in &ifaces {
+                let target = SocketAddr::new(IpAddr::V4(iface.broadcast), self.discovery_port);
+                let _ = self.socket.send_to(&bytes, target).await;
+            }
+        }
+        Ok(())
     }
 
     pub async fn get_peers(&self) -> Vec<DiscoveredPeer> {
@@ -399,6 +561,10 @@ impl DiscoveryService {
     pub fn subscribe(&self) -> broadcast::Receiver<Vec<DiscoveredPeer>> {
         self.updates_tx.subscribe()
     }
+
+    pub fn subscribe_reverse_requests(&self) -> broadcast::Receiver<IncomingReverseConnect> {
+        self.reverse_req_tx.subscribe()
+    }
 }
 
 fn upsert_endpoint(
@@ -407,9 +573,13 @@ fn upsert_endpoint(
     port: u16,
     transport: LinkTransport,
     ts: u64,
+    verified_reachable: bool,
 ) {
     if let Some(existing) = endpoints.iter_mut().find(|e| e.ip == ip && e.port == port) {
         existing.last_seen_ms = ts;
+        if verified_reachable {
+            existing.verified_reachable = true;
+        }
         if transport.priority() > existing.transport.priority() {
             existing.transport = transport;
         }
@@ -419,6 +589,7 @@ fn upsert_endpoint(
             port,
             transport,
             last_seen_ms: ts,
+            verified_reachable,
         });
     }
 }
@@ -436,7 +607,23 @@ mod tests {
     }
 
     #[test]
-    fn peer_selects_wired_endpoint_over_wifi() {
+    fn filters_virtual_and_internal_adapters() {
+        assert!(is_virtual_or_internal_interface("vEthernet (WSL (Hyper-V firewall))", Ipv4Addr::new(172, 24, 80, 1)));
+        assert!(is_virtual_or_internal_interface("vEthernet (Default Switch)", Ipv4Addr::new(172, 20, 10, 1)));
+        assert!(is_virtual_or_internal_interface("VirtualBox Host-Only Ethernet Adapter", Ipv4Addr::new(192, 168, 56, 1)));
+        assert!(is_virtual_or_internal_interface("VMware Network Adapter VMnet8", Ipv4Addr::new(192, 168, 137, 1)));
+        assert!(is_virtual_or_internal_interface("awdl0", Ipv4Addr::new(169, 254, 1, 2)));
+        assert_eq!(
+            classify_interface("vEthernet (WSL)", Ipv4Addr::new(172, 24, 80, 1)),
+            LinkTransport::Unknown
+        );
+        assert!(!is_virtual_or_internal_interface("Wi-Fi", Ipv4Addr::new(10, 20, 30, 40)));
+        assert!(!is_virtual_or_internal_interface("Ethernet", Ipv4Addr::new(192, 168, 0, 10)));
+        assert!(!is_virtual_or_internal_interface("bridge0", Ipv4Addr::new(169, 254, 12, 3)));
+    }
+
+    #[test]
+    fn peer_selects_wired_endpoint_over_wifi_and_prefers_verified_reachable() {
         let mut peer = DiscoveredPeer {
             device_id: "p1".into(),
             name: "Win Desktop".into(),
@@ -449,12 +636,14 @@ mod tests {
                     port: 24800,
                     transport: LinkTransport::Wifi,
                     last_seen_ms: 200,
+                    verified_reachable: true,
                 },
                 DiscoveredEndpoint {
                     ip: "169.254.10.2".into(),
                     port: 24800,
                     transport: LinkTransport::UsbDirect,
                     last_seen_ms: 100,
+                    verified_reachable: true,
                 },
             ],
             best_transport: LinkTransport::Wifi,
@@ -463,5 +652,35 @@ mod tests {
         peer.sort_endpoints();
         assert_eq!(peer.best_transport, LinkTransport::UsbDirect);
         assert_eq!(peer.best_endpoint().unwrap().ip, "169.254.10.2");
+
+        // Unverified fake/disconnected wired IP must NOT beat verified Wi-Fi IP
+        let mut school_laptop = DiscoveredPeer {
+            device_id: "p2".into(),
+            name: "Friend Laptop".into(),
+            os: OsType::Windows,
+            public_key_b64: "def".into(),
+            control_port: 24800,
+            endpoints: vec![
+                DiscoveredEndpoint {
+                    ip: "10.20.30.40".into(),
+                    port: 24800,
+                    transport: LinkTransport::Wifi,
+                    last_seen_ms: 200,
+                    verified_reachable: true,
+                },
+                DiscoveredEndpoint {
+                    ip: "169.254.99.5".into(),
+                    port: 24800,
+                    transport: LinkTransport::UsbDirect,
+                    last_seen_ms: 200,
+                    verified_reachable: false,
+                },
+            ],
+            best_transport: LinkTransport::Unknown,
+            last_seen_ms: 200,
+        };
+        school_laptop.sort_endpoints();
+        assert_eq!(school_laptop.best_transport, LinkTransport::Wifi);
+        assert_eq!(school_laptop.best_endpoint().unwrap().ip, "10.20.30.40");
     }
 }

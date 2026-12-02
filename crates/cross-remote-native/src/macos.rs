@@ -190,6 +190,10 @@ static INJECTED_RIGHT_DOWN: AtomicBool = AtomicBool::new(false);
 static CURSOR_HIDDEN: AtomicBool = AtomicBool::new(false);
 static GRAB_ANCHOR_X: AtomicI64 = AtomicI64::new(640);
 static GRAB_ANCHOR_Y: AtomicI64 = AtomicI64::new(360);
+static GRAB_STARTED_MS: AtomicU64 = AtomicU64::new(0);
+static INJECTED_CURSOR_X_MILLI: AtomicI64 = AtomicI64::new(0);
+static INJECTED_CURSOR_Y_MILLI: AtomicI64 = AtomicI64::new(0);
+static INJECTED_CURSOR_LAST_MS: AtomicU64 = AtomicU64::new(0);
 static ESC_TAP_COUNT: AtomicU32 = AtomicU32::new(0);
 static ESC_LAST_MS: AtomicU64 = AtomicU64::new(0);
 
@@ -283,6 +287,9 @@ pub fn get_cursor_position() -> Option<(f64, f64)> {
 }
 
 pub fn warp_cursor(x: f64, y: f64) -> Result<()> {
+    INJECTED_CURSOR_X_MILLI.store((x * 1000.0).round() as i64, Ordering::SeqCst);
+    INJECTED_CURSOR_Y_MILLI.store((y * 1000.0).round() as i64, Ordering::SeqCst);
+    INJECTED_CURSOR_LAST_MS.store(cross_remote_core::discovery::now_ms(), Ordering::SeqCst);
     unsafe {
         let _ = CGSetLocalEventsSuppressionInterval(0.0);
         CGWarpMouseCursorPosition(CGPoint { x, y });
@@ -291,6 +298,7 @@ pub fn warp_cursor(x: f64, y: f64) -> Result<()> {
 }
 
 pub fn enter_cursor_grab() {
+    GRAB_STARTED_MS.store(cross_remote_core::discovery::now_ms(), Ordering::SeqCst);
     unsafe {
         let main = CGMainDisplayID();
         let bounds = CGDisplayBounds(main);
@@ -481,10 +489,25 @@ fn current_mouse_location() -> CGPoint {
 pub fn inject_input(event: InputEvent, displays: &[DisplayInfo]) -> Result<()> {
     match event {
         InputEvent::MouseMoveRel { dx, dy } => {
-            let cur = current_mouse_location();
+            let now = cross_remote_core::discovery::now_ms();
+            let last = INJECTED_CURSOR_LAST_MS.load(Ordering::Relaxed);
+            // Reuse tracked target during active Wi-Fi TCP bursts so async CGEventPost
+            // latency never drops intermediate moves by reading a stale OS position.
+            let (cur_x, cur_y) = if now.saturating_sub(last) > 120 {
+                let cur = current_mouse_location();
+                (cur.x, cur.y)
+            } else {
+                (
+                    INJECTED_CURSOR_X_MILLI.load(Ordering::Relaxed) as f64 / 1000.0,
+                    INJECTED_CURSOR_Y_MILLI.load(Ordering::Relaxed) as f64 / 1000.0,
+                )
+            };
             let bounds = cross_remote_core::layout::ScreenBounds::from_displays(displays);
-            let nx = (cur.x + dx).clamp(bounds.min_x as f64, (bounds.max_x - 1) as f64);
-            let ny = (cur.y + dy).clamp(bounds.min_y as f64, (bounds.max_y - 1) as f64);
+            let nx = (cur_x + dx).clamp(bounds.min_x as f64, (bounds.max_x - 1) as f64);
+            let ny = (cur_y + dy).clamp(bounds.min_y as f64, (bounds.max_y - 1) as f64);
+            INJECTED_CURSOR_X_MILLI.store((nx * 1000.0).round() as i64, Ordering::Relaxed);
+            INJECTED_CURSOR_Y_MILLI.store((ny * 1000.0).round() as i64, Ordering::Relaxed);
+            INJECTED_CURSOR_LAST_MS.store(now, Ordering::Relaxed);
             post_mouse_move(CGPoint { x: nx, y: ny });
         }
         InputEvent::MouseMoveAbs {
@@ -503,6 +526,9 @@ pub fn inject_input(event: InputEvent, displays: &[DisplayInfo]) -> Result<()> {
                 x: ox + x_norm.clamp(0.0, 1.0) * w,
                 y: oy + y_norm.clamp(0.0, 1.0) * h,
             };
+            INJECTED_CURSOR_X_MILLI.store((pt.x * 1000.0).round() as i64, Ordering::Relaxed);
+            INJECTED_CURSOR_Y_MILLI.store((pt.y * 1000.0).round() as i64, Ordering::Relaxed);
+            INJECTED_CURSOR_LAST_MS.store(cross_remote_core::discovery::now_ms(), Ordering::Relaxed);
             post_mouse_move(pt);
         }
         InputEvent::MouseButton { button, pressed } => {
@@ -719,19 +745,23 @@ extern "C" fn event_tap_callback(
         | K_CG_EVENT_OTHER_MOUSE_DRAGGED => {
             let ax = GRAB_ANCHOR_X.load(Ordering::Relaxed) as f64;
             let ay = GRAB_ANCHOR_Y.load(Ordering::Relaxed) as f64;
-            let mut dx = unsafe { CGEventGetIntegerValueField(event, K_CG_MOUSE_EVENT_DELTA_X) } as f64;
-            let mut dy = unsafe { CGEventGetIntegerValueField(event, K_CG_MOUSE_EVENT_DELTA_Y) } as f64;
+            let dx = unsafe { CGEventGetIntegerValueField(event, K_CG_MOUSE_EVENT_DELTA_X) } as f64;
+            let dy = unsafe { CGEventGetIntegerValueField(event, K_CG_MOUSE_EVENT_DELTA_Y) } as f64;
             let pt = unsafe { CGEventGetLocation(event) };
-            if dx == 0.0 && dy == 0.0 {
-                dx = pt.x - ax;
-                dy = pt.y - ay;
+
+            let now = cross_remote_core::discovery::now_ms();
+            let since_grab = now.saturating_sub(GRAB_STARTED_MS.load(Ordering::Relaxed));
+            let is_warp_spike = since_grab < 90 && (dx.abs() > 160.0 || dy.abs() > 160.0);
+
+            if !is_warp_spike && (dx != 0.0 || dy != 0.0) {
+                let _ = ctx.tx.try_send(CapturedLocalInput::MouseMoveRel {
+                    dx: dx.clamp(-300.0, 300.0),
+                    dy: dy.clamp(-300.0, 300.0),
+                });
             }
-            if dx != 0.0 || dy != 0.0 {
-                let _ = ctx.tx.try_send(CapturedLocalInput::MouseMoveRel { dx, dy });
-                if (pt.x - ax).abs() > 1.0 || (pt.y - ay).abs() > 1.0 {
-                    unsafe {
-                        CGWarpMouseCursorPosition(CGPoint { x: ax, y: ay });
-                    }
+            if (pt.x - ax).abs() > 2.0 || (pt.y - ay).abs() > 2.0 {
+                unsafe {
+                    CGWarpMouseCursorPosition(CGPoint { x: ax, y: ay });
                 }
             }
         }

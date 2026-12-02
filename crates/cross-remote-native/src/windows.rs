@@ -41,6 +41,9 @@ struct HookGlobals {
 }
 
 static HOOK_GLOBALS: OnceLock<HookGlobals> = OnceLock::new();
+static GRAB_STARTED_MS: AtomicU64 = AtomicU64::new(0);
+static SUBPIXEL_X_MILLI: AtomicI32 = AtomicI32::new(0);
+static SUBPIXEL_Y_MILLI: AtomicI32 = AtomicI32::new(0);
 static ESC_TAP_COUNT: AtomicU32 = AtomicU32::new(0);
 static ESC_LAST_MS: AtomicU64 = AtomicU64::new(0);
 
@@ -127,6 +130,7 @@ pub fn warp_cursor(x: f64, y: f64) -> Result<()> {
 }
 
 pub fn enter_cursor_grab() {
+    GRAB_STARTED_MS.store(cross_remote_core::discovery::now_ms(), Ordering::SeqCst);
     let displays = list_displays();
     let primary = displays
         .iter()
@@ -277,21 +281,31 @@ fn is_extended_key(key: LogicalKey) -> bool {
 pub fn inject_input(event: InputEvent, displays: &[DisplayInfo]) -> Result<()> {
     match event {
         InputEvent::MouseMoveRel { dx, dy } => {
-            let input = INPUT {
-                r#type: INPUT_MOUSE,
-                Anonymous: INPUT_0 {
-                    mi: MOUSEINPUT {
-                        dx: dx.round() as i32,
-                        dy: dy.round() as i32,
-                        mouseData: 0,
-                        dwFlags: MOUSEEVENTF_MOVE,
-                        time: 0,
-                        dwExtraInfo: 0,
+            // Preserve sub-pixel fractions from macOS trackpads so slow movement never drops to 0px
+            let total_x = SUBPIXEL_X_MILLI.load(Ordering::Relaxed) + (dx * 1000.0).round() as i32;
+            let total_y = SUBPIXEL_Y_MILLI.load(Ordering::Relaxed) + (dy * 1000.0).round() as i32;
+            let step_x = total_x / 1000;
+            let step_y = total_y / 1000;
+            SUBPIXEL_X_MILLI.store(total_x - step_x * 1000, Ordering::Relaxed);
+            SUBPIXEL_Y_MILLI.store(total_y - step_y * 1000, Ordering::Relaxed);
+
+            if step_x != 0 || step_y != 0 {
+                let input = INPUT {
+                    r#type: INPUT_MOUSE,
+                    Anonymous: INPUT_0 {
+                        mi: MOUSEINPUT {
+                            dx: step_x,
+                            dy: step_y,
+                            mouseData: 0,
+                            dwFlags: MOUSEEVENTF_MOVE,
+                            time: 0,
+                            dwExtraInfo: 0,
+                        },
                     },
-                },
-            };
-            unsafe {
-                SendInput(&[input], size_of::<INPUT>() as i32);
+                };
+                unsafe {
+                    SendInput(&[input], size_of::<INPUT>() as i32);
+                }
             }
         }
         InputEvent::MouseMoveAbs {
@@ -464,8 +478,19 @@ unsafe extern "system" fn mouse_hook_proc(code: i32, wparam: WPARAM, lparam: LPA
                     let ay = g.anchor_y.load(Ordering::Relaxed);
                     let dx = (info.pt.x - ax) as f64;
                     let dy = (info.pt.y - ay) as f64;
-                    if dx != 0.0 || dy != 0.0 {
-                        let _ = g.tx.try_send(CapturedLocalInput::MouseMoveRel { dx, dy });
+
+                    // Ignore pre-SetCursorPos queued edge events right after enter_cursor_grab()
+                    // (e.g. info.pt still at x=0 while anchor is at screen center x=960 -> dx=-960).
+                    let since_grab = cross_remote_core::discovery::now_ms()
+                        .saturating_sub(GRAB_STARTED_MS.load(Ordering::Relaxed));
+                    let is_settle_spike =
+                        since_grab < 90 && (dx.abs() > 160.0 || dy.abs() > 160.0);
+
+                    if !is_settle_spike && (dx != 0.0 || dy != 0.0) {
+                        let _ = g.tx.try_send(CapturedLocalInput::MouseMoveRel {
+                            dx: dx.clamp(-300.0, 300.0),
+                            dy: dy.clamp(-300.0, 300.0),
+                        });
                     }
                 }
                 WM_LBUTTONDOWN => {
