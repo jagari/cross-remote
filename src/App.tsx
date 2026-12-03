@@ -304,21 +304,29 @@ export function App() {
     }
   };
 
-  const handleConnectPeer = (deviceId: string) =>
-    runAction(async () => {
+  const handleConnectPeer = async (deviceId: string): Promise<SessionSnapshot | null> => {
+    let result: SessionSnapshot | null = null;
+    await runAction(async () => {
       const session = await api.connectPeer(deviceId);
+      result = session;
       setStatus((prev) => ({ ...prev, session }));
       const refreshed = await api.getStatus();
       setStatus(refreshed);
     });
+    return result;
+  };
 
-  const handleConnectSavedDevice = (id: string) =>
-    runAction(async () => {
+  const handleConnectSavedDevice = async (id: string): Promise<SessionSnapshot | null> => {
+    let result: SessionSnapshot | null = null;
+    await runAction(async () => {
       const session = await api.connectSavedDevice(id);
+      result = session;
       setStatus((prev) => ({ ...prev, session }));
       const refreshed = await api.getStatus();
       setStatus(refreshed);
     });
+    return result;
+  };
 
   const handleSaveDevice = async (device: SavedDevice) => {
     if (!isTauriRuntime()) {
@@ -603,12 +611,18 @@ export function App() {
 
           {activeTab === "remote" && (
             <RemoteDesktopView
+              config={status.config}
+              peers={status.discovered_peers}
               session={status.session}
-              videoConfig={status.config.remote_video}
+              busy={busy}
               t={t}
+              lang={lang}
               onStart={handleStartRemote}
               onUpdateVideo={handleUpdateRemoteVideo}
               onStop={handleStopRemote}
+              onUpdateConfig={handleUpdateConfig}
+              onConnectSavedDevice={handleConnectSavedDevice}
+              onConnectPeer={handleConnectPeer}
               onGoToDevices={() => setActiveTab("devices")}
             />
           )}
