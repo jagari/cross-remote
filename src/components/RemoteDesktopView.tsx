@@ -591,10 +591,21 @@ export const RemoteDesktopView: React.FC<RemoteDesktopViewProps> = ({
                         <span>{(kbps / 1000).toFixed(1)} Mbps</span>
                       </>
                     )}
+                    {session.transport_protocol && (
+                      <>
+                        <span className="text-white/20">|</span>
+                        <span className="uppercase text-sky-300">{session.transport_protocol}</span>
+                      </>
+                    )}
                     {session.rtt_ms !== null && (
                       <>
                         <span className="text-white/20">|</span>
-                        <span>{session.rtt_ms} ms</span>
+                        <span>
+                          {session.rtt_ms} ms
+                          {session.jitter_ms != null && session.jitter_ms > 0
+                            ? ` ±${session.jitter_ms}`
+                            : ""}
+                        </span>
                       </>
                     )}
                     {resolution && (
@@ -645,9 +656,15 @@ export const RemoteDesktopView: React.FC<RemoteDesktopViewProps> = ({
                   </span>
                 </div>
                 <div className="flex justify-between gap-4">
-                  <span className="text-slate-400">RTT / Decode</span>
+                  <span className="text-slate-400">RTT / Jitter / Decode</span>
                   <span>
-                    {session.rtt_ms ?? "—"}ms / {decodeMs}ms
+                    {session.rtt_ms ?? "—"}ms / ±{session.jitter_ms ?? 0}ms / {decodeMs}ms
+                  </span>
+                </div>
+                <div className="flex justify-between gap-4">
+                  <span className="text-slate-400">Transport</span>
+                  <span className="uppercase">
+                    {session.transport_protocol ?? "tcp"} · {session.link_quality ?? "—"}
                   </span>
                 </div>
                 <div className="flex justify-between gap-4">

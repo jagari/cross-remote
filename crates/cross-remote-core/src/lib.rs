@@ -5,4 +5,5 @@ pub mod keymap;
 pub mod layout;
 pub mod network;
 pub mod protocol;
+pub mod quic;
 pub mod relay;

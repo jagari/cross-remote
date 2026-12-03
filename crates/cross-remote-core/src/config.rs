@@ -337,6 +337,14 @@ impl AppConfig {
             .any(|p| p.device_id == device_id && p.public_key_b64 == public_key_b64)
     }
 
+    /// Checks whether a peer's authenticated X25519 static public key is already trusted
+    /// (known right after the `CRX1` handshake, even before `Message::Hello` arrives).
+    pub fn is_public_key_trusted(&self, public_key_b64: &str) -> bool {
+        self.trusted_peers
+            .iter()
+            .any(|p| p.public_key_b64 == public_key_b64)
+    }
+
     pub fn trust_peer(&mut self, peer: TrustedPeer) {
         self.trusted_peers.retain(|p| p.device_id != peer.device_id);
         self.trusted_peers.push(peer);

@@ -291,9 +291,31 @@ export const DeviceList: React.FC<DeviceListProps> = ({
                         ? t.transport[session.transport]
                         : session.transport_label}
                     </span>
+                    {session.transport_protocol && (
+                      <span
+                        className={`font-mono-code text-[10px] font-bold px-1.5 py-0.5 rounded uppercase ${
+                          session.transport_protocol === "quic"
+                            ? "bg-[#EEF2FF] text-[#1E4BFF]"
+                            : "bg-[#F1F5F9] text-[#4B5566]"
+                        }`}
+                      >
+                        {session.transport_protocol}
+                      </span>
+                    )}
                     {session.rtt_ms !== null && (
-                      <span className="font-mono-code text-[11px] text-[#0D9F6E] pl-1 border-l border-[#D5DBE4]">
+                      <span
+                        className={`font-mono-code text-[11px] pl-1 border-l border-[#D5DBE4] ${
+                          session.link_quality === "poor"
+                            ? "text-[#DC2626]"
+                            : session.link_quality === "fair"
+                            ? "text-[#D97706]"
+                            : "text-[#0D9F6E]"
+                        }`}
+                      >
                         {session.rtt_ms}ms
+                        {session.jitter_ms != null && session.jitter_ms > 0
+                          ? ` ±${session.jitter_ms}`
+                          : ""}
                       </span>
                     )}
                   </div>
@@ -313,10 +335,24 @@ export const DeviceList: React.FC<DeviceListProps> = ({
                 </>
               ) : (
                 <>
-                  <div className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-white border border-[#D5DBE4] text-[11.5px] font-medium text-[#4B5566] mb-2.5">
-                    <Radio className="w-3.5 h-3.5 text-[#1E4BFF]" />
+                  <div
+                    className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full border text-[11.5px] font-medium mb-2.5 ${
+                      session.reconnecting
+                        ? "bg-[#FFFBEB] border-[#FCD34D] text-[#92400E]"
+                        : "bg-white border-[#D5DBE4] text-[#4B5566]"
+                    }`}
+                  >
+                    <Radio
+                      className={`w-3.5 h-3.5 ${
+                        session.reconnecting ? "text-[#D97706] animate-pulse" : "text-[#1E4BFF]"
+                      }`}
+                    />
                     <span>
-                      {peers.length > 0
+                      {session.reconnecting
+                        ? lang === "ko"
+                          ? `재연결 시도 중 (#${session.reconnect_attempt ?? 1})`
+                          : `Reconnecting (#${session.reconnect_attempt ?? 1})`
+                        : peers.length > 0
                         ? lang === "ko"
                           ? `주변 기기 ${peers.length}대 발견됨`
                           : `${peers.length} nearby device${peers.length > 1 ? "s" : ""} ready`

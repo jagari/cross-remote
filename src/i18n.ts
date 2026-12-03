@@ -23,6 +23,7 @@ export interface Translations {
     permissionsNeeded: string;
     permissionsNeededDesc: string;
     standby: string;
+    reconnecting: (attempt: number) => string;
     listeningNearby: string;
   };
   transport: Record<LinkTransport, string>;
@@ -253,6 +254,7 @@ export interface Translations {
   };
   toasts: {
     wired_upgraded: (d?: string | null) => string;
+    p2p_upgraded: (d?: string | null) => string;
     reconnected: (d?: string | null) => string;
     connection_lost: string;
     cursor_reclaimed: string;
@@ -289,6 +291,7 @@ export const DICT: Record<ResolvedLang, Translations> = {
       permissionsNeeded: "macOS 권한 필요",
       permissionsNeededDesc: "손쉬운 사용 및 화면 기록 권한 허용 필요",
       standby: "대기 중",
+      reconnecting: (n) => `재연결 중 (#${n})`,
       listeningNearby: "주변 기기 탐색 중",
     },
     transport: {
@@ -545,6 +548,7 @@ export const DICT: Record<ResolvedLang, Translations> = {
     },
     toasts: {
       wired_upgraded: (d) => `${d ?? "상대 기기"}와 유선 연결로 자동 승격됨`,
+      p2p_upgraded: (d) => `${d ?? "상대 기기"}와 P2P QUIC 직접 연결로 승격됨`,
       reconnected: (d) => `${d ?? "상대 기기"}에 자동 재연결됨`,
       connection_lost: "연결 끊김 — 커서 복구 및 자동 재연결 시도 중…",
       cursor_reclaimed: "긴급 단축키로 커서 제어권 복구",
@@ -579,6 +583,7 @@ export const DICT: Record<ResolvedLang, Translations> = {
       permissionsNeeded: "macOS Permissions Needed",
       permissionsNeededDesc: "Enable Accessibility & Screen Recording to share input and video.",
       standby: "Standby",
+      reconnecting: (n) => `Reconnecting (#${n})`,
       listeningNearby: "Listening for nearby devices",
     },
     transport: {
@@ -836,6 +841,7 @@ export const DICT: Record<ResolvedLang, Translations> = {
     },
     toasts: {
       wired_upgraded: (d) => `Auto-upgraded ${d ?? "peer"} to wired connection`,
+      p2p_upgraded: (d) => `Upgraded ${d ?? "peer"} to direct P2P QUIC`,
       reconnected: (d) => `Automatically reconnected to ${d ?? "peer"}`,
       connection_lost: "Connection dropped — cursor reclaimed locally. Reconnecting…",
       cursor_reclaimed: "Cursor reclaimed locally via emergency hotkey",

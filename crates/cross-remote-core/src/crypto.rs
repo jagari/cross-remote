@@ -69,6 +69,9 @@ pub enum HandshakeRole {
 }
 
 pub struct SessionCipher {
+    role: HandshakeRole,
+    master_secret: [u8; 32],
+    salt: [u8; 64],
     send_cipher: ChaCha20Poly1305,
     recv_cipher: ChaCha20Poly1305,
     send_nonce: u64,
@@ -88,9 +91,9 @@ impl SessionCipher {
         responder_pub: &[u8; 32],
         peer_static_pub: &[u8; 32],
     ) -> Result<Self> {
-        let mut salt = Vec::with_capacity(64);
-        salt.extend_from_slice(initiator_pub);
-        salt.extend_from_slice(responder_pub);
+        let mut salt = [0u8; 64];
+        salt[0..32].copy_from_slice(initiator_pub);
+        salt[32..64].copy_from_slice(responder_pub);
 
         let hk = Hkdf::<Sha256>::new(Some(&salt), shared_secret);
         let mut okm = [0u8; 68];
@@ -114,6 +117,9 @@ impl SessionCipher {
         let recv_cipher = ChaCha20Poly1305::new((&recv_key).into());
 
         Ok(Self {
+            role,
+            master_secret: *shared_secret,
+            salt,
             send_cipher,
             recv_cipher,
             send_nonce: 0,
@@ -121,6 +127,52 @@ impl SessionCipher {
             sas_pin,
             peer_public_key_b64: base64::engine::general_purpose::STANDARD.encode(peer_static_pub),
         })
+    }
+
+    fn derive_sub_keys(&self, info: &[u8]) -> Result<([u8; 32], [u8; 32])> {
+        let hk = Hkdf::<Sha256>::new(Some(&self.salt), &self.master_secret);
+        let mut okm = [0u8; 64];
+        hk.expand(info, &mut okm)
+            .map_err(|_| anyhow::anyhow!("HKDF sub-key expand failed"))?;
+        let mut i2r = [0u8; 32];
+        let mut r2i = [0u8; 32];
+        i2r.copy_from_slice(&okm[0..32]);
+        r2i.copy_from_slice(&okm[32..64]);
+        Ok(match self.role {
+            HandshakeRole::Initiator => (i2r, r2i),
+            HandshakeRole::Responder => (r2i, i2r),
+        })
+    }
+
+    /// Derives an independent directional AEAD pair for a dedicated Bulk stream
+    /// (file transfers & large clipboard images) so its nonce counter is decoupled
+    /// from the Control/Input stream.
+    pub fn derive_bulk_pair(&self) -> Result<(EncryptedSender, EncryptedReceiver)> {
+        let (send_key, recv_key) = self.derive_sub_keys(b"cross-remote-v1-bulk-keys")?;
+        Ok((
+            EncryptedSender {
+                cipher: ChaCha20Poly1305::new((&send_key).into()),
+                nonce: 0,
+            },
+            EncryptedReceiver {
+                cipher: ChaCha20Poly1305::new((&recv_key).into()),
+                nonce: 0,
+            },
+        ))
+    }
+
+    /// Derives order-independent AEAD ciphers for per-frame QUIC unidirectional
+    /// video streams (each frame's `seq` supplies the unique AEAD nonce).
+    pub fn derive_media_pair(&self) -> Result<(MediaEncryptor, MediaDecryptor)> {
+        let (send_key, recv_key) = self.derive_sub_keys(b"cross-remote-v1-media-keys")?;
+        Ok((
+            MediaEncryptor {
+                cipher: ChaCha20Poly1305::new((&send_key).into()),
+            },
+            MediaDecryptor {
+                cipher: ChaCha20Poly1305::new((&recv_key).into()),
+            },
+        ))
     }
 
     fn make_nonce(counter: u64) -> [u8; 12] {
@@ -156,15 +208,18 @@ impl SessionCipher {
     }
 }
 
-/// Performs an authenticated ephemeral + static X25519 handshake over any async stream.
+/// Performs an authenticated ephemeral + static X25519 handshake over split async reader/writer
+/// (e.g., QUIC SendStream + RecvStream).
 /// Wire format per peer: [4B magic "CRX1"][32B ephemeral pub][32B static identity pub] = 68 bytes.
-pub async fn handshake_stream<S>(
-    stream: &mut S,
+pub async fn handshake_split<R, W>(
+    reader: &mut R,
+    writer: &mut W,
     role: HandshakeRole,
     identity: &IdentityKeyPair,
 ) -> Result<SessionCipher>
 where
-    S: AsyncRead + AsyncWrite + Unpin,
+    R: AsyncRead + Unpin,
+    W: AsyncWrite + Unpin,
 {
     let ephemeral_secret = StaticSecret::random_from_rng(OsRng);
     let ephemeral_pub = PublicKey::from(&ephemeral_secret);
@@ -177,14 +232,14 @@ where
     let mut in_buf = [0u8; 68];
     match role {
         HandshakeRole::Initiator => {
-            stream.write_all(&out_buf).await?;
-            stream.flush().await?;
-            stream.read_exact(&mut in_buf).await?;
+            writer.write_all(&out_buf).await?;
+            writer.flush().await?;
+            reader.read_exact(&mut in_buf).await?;
         }
         HandshakeRole::Responder => {
-            stream.read_exact(&mut in_buf).await?;
-            stream.write_all(&out_buf).await?;
-            stream.flush().await?;
+            reader.read_exact(&mut in_buf).await?;
+            writer.write_all(&out_buf).await?;
+            writer.flush().await?;
         }
     }
 
@@ -219,6 +274,20 @@ where
     };
 
     SessionCipher::derive(role, &master_secret, &init_pub, &resp_pub, &peer_static_bytes)
+}
+
+/// Performs an authenticated ephemeral + static X25519 handshake over any async stream.
+/// Wire format per peer: [4B magic "CRX1"][32B ephemeral pub][32B static identity pub] = 68 bytes.
+pub async fn handshake_stream<S>(
+    stream: &mut S,
+    role: HandshakeRole,
+    identity: &IdentityKeyPair,
+) -> Result<SessionCipher>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    let (mut r, mut w) = tokio::io::split(stream);
+    handshake_split(&mut r, &mut w, role, identity).await
 }
 
 pub async fn write_encrypted_message<W>(
@@ -335,6 +404,72 @@ impl EncryptedReceiver {
             .map_err(|_| anyhow::anyhow!("AEAD decrypt failed"))?;
         let msg = decode_message(&plaintext)?;
         Ok((msg, 4 + len))
+    }
+}
+
+/// Order-independent AEAD encryptor for per-frame QUIC unidirectional video streams.
+/// Wire format: `[8B seq_be][4B ciphertext_len_be][ciphertext]`
+#[derive(Clone)]
+pub struct MediaEncryptor {
+    cipher: ChaCha20Poly1305,
+}
+
+#[derive(Clone)]
+pub struct MediaDecryptor {
+    cipher: ChaCha20Poly1305,
+}
+
+impl MediaEncryptor {
+    pub async fn send_frame<W: AsyncWrite + Unpin>(
+        &self,
+        writer: &mut W,
+        seq: u64,
+        msg: &Message,
+    ) -> Result<usize> {
+        let raw = encode_message(msg)?;
+        let nonce_bytes = SessionCipher::make_nonce(seq);
+        let encrypted = self
+            .cipher
+            .encrypt(Nonce::from_slice(&nonce_bytes), raw.as_slice())
+            .map_err(|_| anyhow::anyhow!("Media AEAD encrypt failed"))?;
+        let len = encrypted.len() as u32;
+        writer.write_all(&seq.to_be_bytes()).await?;
+        writer.write_all(&len.to_be_bytes()).await?;
+        writer.write_all(&encrypted).await?;
+        writer.flush().await?;
+        Ok(12 + encrypted.len())
+    }
+}
+
+impl MediaDecryptor {
+    /// Reads only the 8-byte sequence header so callers can drop stale frames BEFORE
+    /// reading/decrypting a large payload!
+    pub async fn read_seq<R: AsyncRead + Unpin>(&self, reader: &mut R) -> Result<u64> {
+        let mut seq_buf = [0u8; 8];
+        reader.read_exact(&mut seq_buf).await?;
+        Ok(u64::from_be_bytes(seq_buf))
+    }
+
+    pub async fn recv_frame_after_seq<R: AsyncRead + Unpin>(
+        &self,
+        reader: &mut R,
+        seq: u64,
+    ) -> Result<(Message, usize)> {
+        let mut len_buf = [0u8; 4];
+        reader.read_exact(&mut len_buf).await?;
+        let len = u32::from_be_bytes(len_buf) as usize;
+        if len == 0 || len > MAX_FRAME_BYTES + 64 {
+            bail!("invalid media encrypted frame length: {}", len);
+        }
+        let mut encrypted = vec![0u8; len];
+        reader.read_exact(&mut encrypted).await?;
+        let nonce_bytes = SessionCipher::make_nonce(seq);
+        let plaintext = self
+            .cipher
+            .decrypt(Nonce::from_slice(&nonce_bytes), encrypted.as_slice())
+            .map_err(|_| anyhow::anyhow!("Media AEAD decrypt failed"))?;
+        let msg = decode_message(&plaintext)?;
+        Ok((msg, 12 + len))
     }
 }
 

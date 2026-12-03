@@ -7,7 +7,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::net::UdpSocket;
-use tokio::sync::{broadcast, RwLock};
+use tokio::sync::{broadcast, Notify, RwLock};
 use tracing::{debug, trace, warn};
 
 use crate::protocol::{DeviceProfile, LinkTransport, OsType, PROTOCOL_VERSION};
@@ -77,6 +77,10 @@ struct DiscoveryBeacon {
     public_key_b64: String,
     /// Advertised interface addresses along with their detected transport type.
     advertised_addrs: Vec<(String, LinkTransport)>,
+    /// True when sent as a direct unicast probe to a saved/known IP (e.g. Tailscale/VPN
+    /// or broadcast-isolated Wi-Fi); receiver replies immediately with a unicast beacon.
+    #[serde(default)]
+    is_probe: bool,
 }
 
 /// UDP signaling packet sent when a direct TCP connect fails (e.g., Windows Firewall blocking
@@ -262,6 +266,54 @@ pub fn list_local_interfaces() -> Vec<LocalInterfaceInfo> {
     result
 }
 
+/// Deterministic fingerprint of active local network interfaces for detecting
+/// Wi-Fi changes, sleep/wake recovery, and USB/Ethernet cable plug/unplug events.
+pub fn interface_fingerprint() -> String {
+    let mut parts: Vec<String> = list_local_interfaces()
+        .into_iter()
+        .map(|i| format!("{}:{}:{:?}", i.name, i.ip, i.transport))
+        .collect();
+    parts.sort();
+    parts.join("|")
+}
+
+/// Classifies the physical transport of an established socket by matching its local IP
+/// (or matching peer subnet) against active local interfaces, avoiding `Unknown` on
+/// standard RFC1918 LAN addresses (`192.168.x.x`, `10.x.x.x`).
+pub fn classify_socket_transport(local_ip: Option<IpAddr>, peer_ip: IpAddr) -> LinkTransport {
+    let ifaces = list_local_interfaces();
+
+    if let Some(IpAddr::V4(local_v4)) = local_ip {
+        if !local_v4.is_unspecified() {
+            if let Some(found) = ifaces.iter().find(|i| i.ip == local_v4) {
+                if found.transport != LinkTransport::Unknown {
+                    return found.transport;
+                }
+            }
+        }
+    }
+
+    if let IpAddr::V4(peer_v4) = peer_ip {
+        let direct = classify_interface("", peer_v4);
+        if direct != LinkTransport::Unknown {
+            return direct;
+        }
+        // Fallback: match peer IP to the local interface whose subnet contains it
+        let peer_u32 = u32::from(peer_v4);
+        for iface in &ifaces {
+            let local_u32 = u32::from(iface.ip);
+            let bcast_u32 = u32::from(iface.broadcast);
+            let host_mask = bcast_u32 ^ local_u32;
+            let net_mask = !host_mask;
+            if net_mask != 0 && (peer_u32 & net_mask) == (local_u32 & net_mask) {
+                return iface.transport;
+            }
+        }
+    }
+
+    LinkTransport::Unknown
+}
+
 fn create_reusable_udp_socket(port: u16) -> Result<UdpSocket> {
     let socket = Socket::new(Domain::IPV4, Type::DGRAM, Some(Protocol::UDP))?;
     socket.set_reuse_address(true)?;
@@ -282,6 +334,8 @@ pub struct DiscoveryService {
     updates_tx: broadcast::Sender<Vec<DiscoveredPeer>>,
     reverse_req_tx: broadcast::Sender<IncomingReverseConnect>,
     low_power_mode: Arc<AtomicBool>,
+    probe_targets: Arc<RwLock<Vec<String>>>,
+    scan_notify: Arc<Notify>,
     socket: Arc<UdpSocket>,
     local_profile: Arc<RwLock<DeviceProfile>>,
     discovery_port: u16,
@@ -292,28 +346,72 @@ impl DiscoveryService {
         self.low_power_mode.store(enabled, Ordering::Relaxed);
     }
 
+    /// Updates direct unicast probe target IPs (from Saved Devices / Trusted Peers)
+    /// so peers across VPNs (Tailscale/ZeroTier) or broadcast-blocked Wi-Fi still show online.
+    pub async fn set_probe_targets(&self, targets: Vec<String>) {
+        let mut unique = Vec::new();
+        for raw in targets {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() || trimmed.starts_with("relay://") {
+                continue;
+            }
+            let ip_part = trimmed
+                .rsplit_once(':')
+                .map(|(h, _)| h)
+                .unwrap_or(trimmed);
+            if ip_part.parse::<Ipv4Addr>().is_ok() {
+                let s = ip_part.to_string();
+                if !unique.contains(&s) {
+                    unique.push(s);
+                }
+            }
+        }
+        *self.probe_targets.write().await = unique;
+        self.scan_notify.notify_one();
+    }
+
+    /// Triggers an immediate discovery broadcast + unicast probe burst
+    /// (called on network interface change, wake from sleep, or manual refresh).
+    pub fn trigger_immediate_scan(&self) {
+        self.scan_notify.notify_one();
+    }
+
     pub fn start(local_profile: Arc<RwLock<DeviceProfile>>, discovery_port: u16) -> Result<Self> {
         let peers = Arc::new(RwLock::new(HashMap::<String, DiscoveredPeer>::new()));
         let (updates_tx, _) = broadcast::channel(32);
         let (reverse_req_tx, _) = broadcast::channel(16);
         let low_power_mode = Arc::new(AtomicBool::new(false));
+        let probe_targets = Arc::new(RwLock::new(Vec::<String>::new()));
+        let scan_notify = Arc::new(Notify::new());
 
         let socket = Arc::new(create_reusable_udp_socket(discovery_port)?);
 
-        // Sender task: broadcasts beacon across EVERY active interface (USB/Thunderbolt/Ethernet/Wi-Fi).
-        // Automatically backs off to 5s interval when connected to save CPU/battery.
+        // Sender task: broadcasts beacon across EVERY active interface (USB/Thunderbolt/Ethernet/Wi-Fi)
+        // AND sends direct unicast probes to known saved/VPN peer IPs.
+        // Automatically backs off to 5s interval when connected to save CPU/battery,
+        // and wakes immediately when `scan_notify` fires on network changes.
         {
             let sock = socket.clone();
             let profile_lock = local_profile.clone();
             let lp = low_power_mode.clone();
+            let probes = probe_targets.clone();
+            let notify = scan_notify.clone();
             tokio::spawn(async move {
+                let mut first_run = true;
                 loop {
-                    let wait = if lp.load(Ordering::Relaxed) {
-                        Duration::from_secs(5)
-                    } else {
-                        Duration::from_millis(1800)
-                    };
-                    tokio::time::sleep(wait).await;
+                    if !first_run {
+                        let wait = if lp.load(Ordering::Relaxed) {
+                            Duration::from_secs(5)
+                        } else {
+                            Duration::from_millis(1800)
+                        };
+                        tokio::select! {
+                            _ = tokio::time::sleep(wait) => {}
+                            _ = notify.notified() => {}
+                        }
+                    }
+                    first_run = false;
+
                     let ifaces = list_local_interfaces();
                     let profile = profile_lock.read().await.clone();
                     let advertised_addrs: Vec<(String, LinkTransport)> = ifaces
@@ -324,27 +422,50 @@ impl DiscoveryService {
                     let beacon = DiscoveryBeacon {
                         magic: BEACON_MAGIC.to_string(),
                         protocol_version: PROTOCOL_VERSION,
-                        device_id: profile.device_id,
-                        name: profile.name,
+                        device_id: profile.device_id.clone(),
+                        name: profile.name.clone(),
                         os: profile.os,
                         control_port: profile.control_port,
-                        public_key_b64: profile.public_key_b64,
-                        advertised_addrs,
+                        public_key_b64: profile.public_key_b64.clone(),
+                        advertised_addrs: advertised_addrs.clone(),
+                        is_probe: false,
                     };
 
-                    let Ok(bytes) = serde_json::to_vec(&beacon) else {
-                        continue;
-                    };
+                    if let Ok(bytes) = serde_json::to_vec(&beacon) {
+                        // 1) Limited broadcast 255.255.255.255
+                        let global_bcast =
+                            SocketAddr::new(IpAddr::V4(Ipv4Addr::BROADCAST), discovery_port);
+                        let _ = sock.send_to(&bytes, global_bcast).await;
 
-                    // 1) Limited broadcast 255.255.255.255
-                    let global_bcast = SocketAddr::new(IpAddr::V4(Ipv4Addr::BROADCAST), discovery_port);
-                    let _ = sock.send_to(&bytes, global_bcast).await;
-
-                    // 2) Per-interface subnet broadcast (crucial for USB-C / Thunderbolt / secondary NICs)
-                    for iface in &ifaces {
-                        let target = SocketAddr::new(IpAddr::V4(iface.broadcast), discovery_port);
-                        let _ = sock.send_to(&bytes, target).await;
+                        // 2) Per-interface subnet broadcast (crucial for USB-C / Thunderbolt / secondary NICs)
+                        for iface in &ifaces {
+                            let target =
+                                SocketAddr::new(IpAddr::V4(iface.broadcast), discovery_port);
+                            let _ = sock.send_to(&bytes, target).await;
+                        }
                     }
+
+                    // 3) Unicast active probes to saved / VPN peer IPs (works even when UDP broadcast is blocked!)
+                    let target_ips = probes.read().await.clone();
+                    if !target_ips.is_empty() {
+                        let probe_beacon = DiscoveryBeacon {
+                            is_probe: true,
+                            ..beacon
+                        };
+                        if let Ok(probe_bytes) = serde_json::to_vec(&probe_beacon) {
+                            for ip_str in target_ips {
+                                if let Ok(v4) = ip_str.parse::<Ipv4Addr>() {
+                                    // Skip our own local IPs
+                                    if ifaces.iter().any(|i| i.ip == v4) {
+                                        continue;
+                                    }
+                                    let target = SocketAddr::new(IpAddr::V4(v4), discovery_port);
+                                    let _ = sock.send_to(&probe_bytes, target).await;
+                                }
+                            }
+                        }
+                    }
+
                     trace!("Sent discovery beacon to {} interfaces", ifaces.len());
                 }
             });
@@ -391,6 +512,31 @@ impl DiscoveryService {
                             let my_id = profile_lock.read().await.device_id.clone();
                             if beacon.device_id == my_id {
                                 continue;
+                            }
+
+                            // If this arrived as an active unicast probe, immediately send a direct
+                            // unicast reply beacon so the requester discovers us even across VPNs or
+                            // broadcast-isolated Wi-Fi!
+                            if beacon.is_probe {
+                                let profile = profile_lock.read().await.clone();
+                                let ifaces = list_local_interfaces();
+                                let reply = DiscoveryBeacon {
+                                    magic: BEACON_MAGIC.to_string(),
+                                    protocol_version: PROTOCOL_VERSION,
+                                    device_id: profile.device_id,
+                                    name: profile.name,
+                                    os: profile.os,
+                                    control_port: profile.control_port,
+                                    public_key_b64: profile.public_key_b64,
+                                    advertised_addrs: ifaces
+                                        .iter()
+                                        .map(|i| (i.ip.to_string(), i.transport))
+                                        .collect(),
+                                    is_probe: false,
+                                };
+                                if let Ok(reply_bytes) = serde_json::to_vec(&reply) {
+                                    let _ = sock.send_to(&reply_bytes, src_addr).await;
+                                }
                             }
 
                             let ts = now_ms();
@@ -493,6 +639,8 @@ impl DiscoveryService {
             updates_tx,
             reverse_req_tx,
             low_power_mode,
+            probe_targets,
+            scan_notify,
             socket,
             local_profile,
             discovery_port,
