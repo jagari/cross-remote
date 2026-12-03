@@ -1624,6 +1624,7 @@ impl EngineState {
                     public_key_b64: Some(peer_pub_b64.clone()),
                     pinned: existing_pinned,
                     last_connected_ms: now_ms(),
+                    remote_overrides: None,
                 });
                 let _ = cfg.save();
                 cfg.clone()

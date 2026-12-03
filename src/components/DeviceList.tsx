@@ -45,8 +45,8 @@ interface DeviceListProps {
   busy: boolean;
   t: Translations;
   lang: ResolvedLang;
-  onConnectPeer: (deviceId: string) => Promise<void>;
-  onConnectSavedDevice: (id: string) => Promise<void>;
+  onConnectPeer: (deviceId: string) => Promise<unknown>;
+  onConnectSavedDevice: (id: string) => Promise<unknown>;
   onSaveDevice: (device: SavedDevice) => Promise<void>;
   onRemoveSavedDevice: (id: string) => Promise<void>;
   onConnectManualIp: (addr: string) => Promise<void>;
@@ -226,6 +226,7 @@ export const DeviceList: React.FC<DeviceListProps> = ({
       public_key_b64: existing?.public_key_b64 ?? null,
       pinned: true,
       last_connected_ms: existing?.last_connected_ms ?? Date.now(),
+      remote_overrides: existing?.remote_overrides ?? null,
     });
     setModalOpen(false);
   };
@@ -380,7 +381,7 @@ export const DeviceList: React.FC<DeviceListProps> = ({
                 </div>
                 <p className="text-[11px] text-[#647084] mt-1 leading-snug">
                   {lang === "ko"
-                    ? "상대 PC에서 Cross Remote를 켜세요"
+                    ? "상대 PC에서 Cross Remote 실행 필요"
                     : "Open Cross Remote on your other PC"}
                 </p>
               </div>

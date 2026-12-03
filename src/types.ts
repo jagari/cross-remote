@@ -95,6 +95,46 @@ export interface TrustedPeer {
   last_known_ips: string[];
 }
 
+export type ScaleMode = "fit" | "actual";
+export type AudioOutputMode = "client" | "host" | "both" | "muted";
+export type CursorStyleMode = "default" | "crosshair" | "hidden";
+export type GuiDisplayMode = "windowed" | "borderless" | "fullscreen";
+export type VideoDecoderMode = "auto" | "hardware" | "software";
+export type VideoCodecMode = "auto" | "mjpeg_simd" | "h264" | "hevc";
+export type RendererMode = "canvas2d" | "webgl";
+
+export interface RemoteDesktopSettings {
+  // Basic
+  max_width: number;
+  target_fps: number;
+  bitrate_mbps: number;
+  quality: number;
+  adaptive_fps: boolean;
+  image_smoothing: boolean;
+  scale_mode: ScaleMode;
+  // Audio
+  mute_host_pc: boolean;
+  audio_output: AudioOutputMode;
+  // Input
+  invert_scroll: boolean;
+  mouse_sensitivity: number;
+  capture_system_shortcuts: boolean;
+  cursor_style: CursorStyleMode;
+  // UI
+  display_mode: GuiDisplayMode;
+  show_overlay: boolean;
+  show_stats_overlay: boolean;
+  show_warnings: boolean;
+  show_toolbar_hints: boolean;
+  // Advanced
+  video_decoder: VideoDecoderMode;
+  video_codec: VideoCodecMode;
+  renderer: RendererMode;
+  show_perf_metrics: boolean;
+}
+
+export type RemoteDesktopSettingsOverride = Partial<RemoteDesktopSettings>;
+
 export interface SavedDevice {
   id: string;
   name: string;
@@ -105,6 +145,7 @@ export interface SavedDevice {
   public_key_b64: string | null;
   pinned: boolean;
   last_connected_ms: number;
+  remote_overrides?: RemoteDesktopSettingsOverride | null;
 }
 
 export interface UpdateInfo {
@@ -161,6 +202,7 @@ export interface AppConfig {
   trusted_peers: TrustedPeer[];
   saved_devices: SavedDevice[];
   remote_video: RemoteVideoConfig;
+  remote_desktop_settings?: RemoteDesktopSettings;
 }
 
 export interface SessionSnapshot {

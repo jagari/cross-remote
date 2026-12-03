@@ -1,6 +1,6 @@
 [package]
 name = "cross-remote-app"
-version = "0.6.1"
+version = "0.7.0"
 description = "Cross Remote — Universal Control & Remote Desktop for macOS and Windows"
 authors = ["Cross Remote"]
 edition = "2021"

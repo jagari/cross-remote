@@ -23,7 +23,193 @@ pub struct TrustedPeer {
     pub last_known_ips: Vec<String>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+fn default_language() -> String {
+    "auto".to_string()
+}
+
+fn default_true() -> bool {
+    true
+}
+
+fn default_max_width() -> u32 {
+    1920
+}
+
+fn default_target_fps() -> u8 {
+    60
+}
+
+fn default_quality() -> u8 {
+    75
+}
+
+fn default_sensitivity() -> f32 {
+    1.0
+}
+
+fn default_scale_mode() -> String {
+    "fit".to_string()
+}
+
+fn default_audio_output() -> String {
+    "client".to_string()
+}
+
+fn default_cursor_style() -> String {
+    "crosshair".to_string()
+}
+
+fn default_display_mode() -> String {
+    "windowed".to_string()
+}
+
+fn default_auto() -> String {
+    "auto".to_string()
+}
+
+fn default_renderer() -> String {
+    "canvas2d".to_string()
+}
+
+/// Global Remote Desktop configuration (can be selectively overridden per saved device).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct RemoteDesktopSettings {
+    // 1. Basic / Video
+    #[serde(default = "default_max_width")]
+    pub max_width: u32,
+    #[serde(default = "default_target_fps")]
+    pub target_fps: u8,
+    /// Target bitrate in Mbps (`0` = auto).
+    #[serde(default)]
+    pub bitrate_mbps: u16,
+    #[serde(default = "default_quality")]
+    pub quality: u8,
+    #[serde(default = "default_true")]
+    pub adaptive_fps: bool,
+    #[serde(default = "default_true")]
+    pub image_smoothing: bool,
+    #[serde(default = "default_scale_mode")]
+    pub scale_mode: String,
+
+    // 2. Audio
+    #[serde(default)]
+    pub mute_host_pc: bool,
+    #[serde(default = "default_audio_output")]
+    pub audio_output: String,
+
+    // 3. Input
+    #[serde(default)]
+    pub invert_scroll: bool,
+    #[serde(default = "default_sensitivity")]
+    pub mouse_sensitivity: f32,
+    #[serde(default = "default_true")]
+    pub capture_system_shortcuts: bool,
+    #[serde(default = "default_cursor_style")]
+    pub cursor_style: String,
+
+    // 4. UI
+    #[serde(default = "default_display_mode")]
+    pub display_mode: String,
+    #[serde(default = "default_true")]
+    pub show_overlay: bool,
+    #[serde(default = "default_true")]
+    pub show_stats_overlay: bool,
+    #[serde(default = "default_true")]
+    pub show_warnings: bool,
+    #[serde(default = "default_true")]
+    pub show_toolbar_hints: bool,
+
+    // 5. Advanced
+    #[serde(default = "default_auto")]
+    pub video_decoder: String,
+    #[serde(default = "default_auto")]
+    pub video_codec: String,
+    #[serde(default = "default_renderer")]
+    pub renderer: String,
+    #[serde(default)]
+    pub show_perf_metrics: bool,
+}
+
+impl Default for RemoteDesktopSettings {
+    fn default() -> Self {
+        Self {
+            max_width: default_max_width(),
+            target_fps: default_target_fps(),
+            bitrate_mbps: 0,
+            quality: default_quality(),
+            adaptive_fps: true,
+            image_smoothing: true,
+            scale_mode: default_scale_mode(),
+            mute_host_pc: false,
+            audio_output: default_audio_output(),
+            invert_scroll: false,
+            mouse_sensitivity: default_sensitivity(),
+            capture_system_shortcuts: true,
+            cursor_style: default_cursor_style(),
+            display_mode: default_display_mode(),
+            show_overlay: true,
+            show_stats_overlay: true,
+            show_warnings: true,
+            show_toolbar_hints: true,
+            video_decoder: default_auto(),
+            video_codec: default_auto(),
+            renderer: default_renderer(),
+            show_perf_metrics: false,
+        }
+    }
+}
+
+/// Optional per-device overrides for Remote Desktop settings.
+/// Any `Some(...)` field takes priority over the global `RemoteDesktopSettings`.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct RemoteDesktopSettingsOverride {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_width: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_fps: Option<u8>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bitrate_mbps: Option<u16>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub quality: Option<u8>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub adaptive_fps: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub image_smoothing: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scale_mode: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mute_host_pc: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub audio_output: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub invert_scroll: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mouse_sensitivity: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub capture_system_shortcuts: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cursor_style: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub display_mode: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub show_overlay: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub show_stats_overlay: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub show_warnings: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub show_toolbar_hints: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub video_decoder: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub video_codec: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub renderer: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub show_perf_metrics: Option<bool>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SavedDevice {
     pub id: String,
     pub name: String,
@@ -40,14 +226,8 @@ pub struct SavedDevice {
     pub pinned: bool,
     #[serde(default)]
     pub last_connected_ms: u64,
-}
-
-fn default_language() -> String {
-    "auto".to_string()
-}
-
-fn default_true() -> bool {
-    true
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remote_overrides: Option<RemoteDesktopSettingsOverride>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -86,6 +266,8 @@ pub struct AppConfig {
     #[serde(default)]
     pub saved_devices: Vec<SavedDevice>,
     pub remote_video: RemoteVideoConfig,
+    #[serde(default)]
+    pub remote_desktop_settings: RemoteDesktopSettings,
 }
 
 impl AppConfig {
@@ -141,6 +323,7 @@ impl AppConfig {
             trusted_peers: Vec::new(),
             saved_devices: Vec::new(),
             remote_video: RemoteVideoConfig::default(),
+            remote_desktop_settings: RemoteDesktopSettings::default(),
         }
     }
 
@@ -180,6 +363,9 @@ impl AppConfig {
             if device.public_key_b64.is_none() {
                 device.public_key_b64 = existing.public_key_b64.clone();
             }
+            if device.remote_overrides.is_none() {
+                device.remote_overrides = existing.remote_overrides.clone();
+            }
         }
         device.addresses.truncate(6);
         self.saved_devices.retain(|d| d.id != device.id);
@@ -217,5 +403,51 @@ impl AppConfig {
         let json = serde_json::to_string_pretty(self)?;
         fs::write(&path, json)?;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn upsert_saved_device_preserves_remote_overrides() {
+        let mut cfg = AppConfig::generate_default();
+        cfg.upsert_saved_device(SavedDevice {
+            id: "dev-1".into(),
+            name: "Win PC".into(),
+            os: OsType::Windows,
+            addresses: vec!["192.168.0.10:24800".into()],
+            relay_server: None,
+            relay_room_code: None,
+            public_key_b64: None,
+            pinned: true,
+            last_connected_ms: 100,
+            remote_overrides: Some(RemoteDesktopSettingsOverride {
+                target_fps: Some(30),
+                invert_scroll: Some(true),
+                ..Default::default()
+            }),
+        });
+
+        // Reconnect auto-save passes `remote_overrides: None`; existing overrides must survive!
+        cfg.upsert_saved_device(SavedDevice {
+            id: "dev-1".into(),
+            name: "Win PC".into(),
+            os: OsType::Windows,
+            addresses: vec!["192.168.0.11:24800".into()],
+            relay_server: None,
+            relay_room_code: None,
+            public_key_b64: Some("pk".into()),
+            pinned: true,
+            last_connected_ms: 200,
+            remote_overrides: None,
+        });
+
+        let dev = cfg.saved_devices.iter().find(|d| d.id == "dev-1").unwrap();
+        let ov = dev.remote_overrides.as_ref().unwrap();
+        assert_eq!(ov.target_fps, Some(30));
+        assert_eq!(ov.invert_scroll, Some(true));
+        assert_eq!(dev.addresses.len(), 2);
     }
 }
