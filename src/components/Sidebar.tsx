@@ -148,6 +148,8 @@ export const Sidebar: React.FC<SidebarProps> = ({
           className={`p-3 rounded-lg border ${
             session.connected
               ? "bg-[#F0FDF7] border-[#A7F3D0]"
+              : session.reconnecting
+              ? "bg-[#FFFBEB] border-[#FDE68A]"
               : "bg-[#F5F7FA] border-[#E3E7EE]"
           }`}
         >
@@ -157,11 +159,17 @@ export const Sidebar: React.FC<SidebarProps> = ({
                 className={`w-2 h-2 rounded-full shrink-0 ${
                   session.connected
                     ? "bg-[#0D9F6E] shadow-[0_0_0_3px_rgba(13,159,110,0.18)]"
+                    : session.reconnecting
+                    ? "bg-[#D97706] animate-pulse"
                     : "bg-[#94A3B8]"
                 }`}
               />
               <span className="truncate">
-                {session.connected ? session.peer?.name ?? "Connected" : t.nav.standby}
+                {session.connected
+                  ? session.peer?.name ?? "Connected"
+                  : session.reconnecting
+                  ? t.nav.reconnecting(session.reconnect_attempt ?? 1)
+                  : t.nav.standby}
               </span>
             </span>
             {session.connected && session.rtt_ms !== null && (
@@ -170,15 +178,22 @@ export const Sidebar: React.FC<SidebarProps> = ({
               </span>
             )}
           </div>
-          <div className="mt-1.5 flex items-center gap-1.5 text-[11px] text-[#4B5566]">
+          <div className="mt-1.5 flex items-center justify-between gap-1.5 text-[11px] text-[#4B5566]">
             {session.connected ? (
               <>
-                {session.is_wired ? (
-                  <Cable className="w-3.5 h-3.5 text-[#0D9F6E] shrink-0" />
-                ) : (
-                  <Wifi className="w-3.5 h-3.5 text-[#1E4BFF] shrink-0" />
+                <span className="flex items-center gap-1.5 min-w-0">
+                  {session.is_wired ? (
+                    <Cable className="w-3.5 h-3.5 text-[#0D9F6E] shrink-0" />
+                  ) : (
+                    <Wifi className="w-3.5 h-3.5 text-[#1E4BFF] shrink-0" />
+                  )}
+                  <span className="truncate">{transportText}</span>
+                </span>
+                {session.transport_protocol && (
+                  <span className="font-mono-code text-[10px] font-bold uppercase px-1.5 py-0.5 rounded bg-white/80 text-[#1E4BFF] border border-[#D5DBE4] shrink-0">
+                    {session.transport_protocol}
+                  </span>
                 )}
-                <span className="truncate">{transportText}</span>
               </>
             ) : (
               <span className="truncate text-[#647084]">{t.nav.listeningNearby}</span>

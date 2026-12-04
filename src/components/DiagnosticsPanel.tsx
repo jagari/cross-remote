@@ -88,9 +88,15 @@ export const DiagnosticsPanel: React.FC<DiagnosticsPanelProps> = ({ t }) => {
           <div className="grid grid-cols-2 lg:grid-cols-4 gap-3.5">
             <MetricCard
               label={t.diagnostics.tcpListener}
-              value={report.tcp_listener_ok ? t.diagnostics.healthy : t.diagnostics.portError}
-              sub={`TCP ${report.control_port} · UDP ${report.discovery_port}`}
-              ok={report.tcp_listener_ok}
+              value={
+                report.quic_listener_ok && report.tcp_listener_ok
+                  ? `QUIC + TCP ${t.diagnostics.healthy}`
+                  : report.tcp_listener_ok
+                  ? `TCP ${t.diagnostics.healthy}`
+                  : t.diagnostics.portError
+              }
+              sub={`QUIC/TCP ${report.control_port} · UDP ${report.discovery_port}`}
+              ok={Boolean(report.quic_listener_ok || report.tcp_listener_ok)}
             />
             <MetricCard
               label={t.diagnostics.uptime}
@@ -101,13 +107,21 @@ export const DiagnosticsPanel: React.FC<DiagnosticsPanelProps> = ({ t }) => {
             <MetricCard
               label={t.diagnostics.inputsSentRecv}
               value={`${report.input_events_sent.toLocaleString()} / ${report.input_events_received.toLocaleString()}`}
-              sub={report.rtt_ms !== null ? `RTT ${report.rtt_ms} ms` : report.transport_label}
+              sub={
+                report.rtt_ms !== null
+                  ? `${report.transport_protocol?.toUpperCase() ?? "LINK"} · RTT ${report.rtt_ms}ms${
+                      report.jitter_ms != null ? ` (±${report.jitter_ms}ms)` : ""
+                    }`
+                  : report.transport_label
+              }
               ok={report.connected}
             />
             <MetricCard
               label={t.diagnostics.videoSentDropped}
               value={`${report.frames_sent.toLocaleString()} / ${report.frames_dropped.toLocaleString()}`}
-              sub={`${t.diagnostics.autoRecovery}: ${report.reconnect_count} · ${t.diagnostics.wiredUpgrades}: ${report.wired_upgrade_count}`}
+              sub={`${t.diagnostics.autoRecovery}: ${report.reconnect_count} · ${t.diagnostics.wiredUpgrades}: ${report.wired_upgrade_count}${
+                (report.p2p_upgrade_count ?? 0) > 0 ? ` · P2P: ${report.p2p_upgrade_count}` : ""
+              }`}
               ok
             />
           </div>

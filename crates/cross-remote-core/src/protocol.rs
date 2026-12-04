@@ -1,10 +1,50 @@
 use serde::{Deserialize, Serialize};
 
-pub const PROTOCOL_VERSION: u16 = 2;
+pub const PROTOCOL_VERSION: u16 = 3;
+pub const MIN_COMPATIBLE_PROTOCOL_VERSION: u16 = 2;
 pub const DEFAULT_CONTROL_PORT: u16 = 24800;
 pub const DEFAULT_DISCOVERY_PORT: u16 = 24801;
 pub const DEFAULT_RELAY_PORT: u16 = 24802;
 pub const MAX_FRAME_BYTES: usize = 16 * 1024 * 1024; // 16 MiB safety cap
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TransportProtocol {
+    Quic,
+    Tcp,
+}
+
+impl TransportProtocol {
+    pub fn label(self) -> &'static str {
+        match self {
+            TransportProtocol::Quic => "QUIC",
+            TransportProtocol::Tcp => "TCP",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LinkQuality {
+    Excellent,
+    Good,
+    Fair,
+    Poor,
+}
+
+impl LinkQuality {
+    pub fn from_metrics(rtt_ms: u32, jitter_ms: u32) -> Self {
+        if rtt_ms <= 20 && jitter_ms <= 8 {
+            LinkQuality::Excellent
+        } else if rtt_ms <= 60 && jitter_ms <= 25 {
+            LinkQuality::Good
+        } else if rtt_ms <= 140 && jitter_ms <= 60 {
+            LinkQuality::Fair
+        } else {
+            LinkQuality::Poor
+        }
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -308,6 +348,27 @@ pub enum Message {
     Disconnect {
         reason: String,
     },
+    /// v3+: Advertises STUN-reflexive and local UDP addresses over an existing session
+    /// (e.g., Cloud Relay) to coordinate a direct P2P QUIC hole-punch upgrade.
+    PunchOffer {
+        external_udp_addr: Option<String>,
+        local_udp_addrs: Vec<String>,
+    },
+}
+
+impl Message {
+    /// Returns true for high-volume transfer messages that should be routed onto
+    /// the dedicated QUIC Bulk stream (isolated from Input/Heartbeat latency).
+    pub fn is_bulk(&self) -> bool {
+        matches!(
+            self,
+            Message::FileOffer(_)
+                | Message::FileAccept { .. }
+                | Message::FileChunk(_)
+                | Message::FileComplete { .. }
+                | Message::Clipboard(ClipboardPayload::ImagePng { .. })
+        )
+    }
 }
 
 pub fn encode_message(msg: &Message) -> anyhow::Result<Vec<u8>> {

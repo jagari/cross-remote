@@ -1,8 +1,8 @@
 use anyhow::{bail, Context, Result};
 use cross_remote_core::config::{AppConfig, SavedDevice, TrustedPeer};
 use cross_remote_core::discovery::{
-    classify_interface, list_local_interfaces, now_ms, DiscoveredEndpoint, DiscoveredPeer,
-    DiscoveryService, LocalInterfaceInfo,
+    classify_interface, interface_fingerprint, list_local_interfaces, now_ms, DiscoveredEndpoint,
+    DiscoveredPeer, DiscoveryService, LocalInterfaceInfo,
 };
 use cross_remote_core::keymap::translate_key_for_peer;
 use cross_remote_core::layout::{
@@ -10,14 +10,16 @@ use cross_remote_core::layout::{
     ScreenBounds,
 };
 use cross_remote_core::network::{
-    accept_encrypted, connect_direct_addr, connect_smart, EstablishedConnection,
+    accept_encrypted, connect_direct_dual, connect_smart_dual, decide_session_replacement,
+    resolve_pairing_action, EstablishedTransport, PairingAction, SessionReplaceDecision,
 };
 use cross_remote_core::protocol::{
     ClipboardPayload, DeviceProfile, EdgeDirection, FileChunk, FileTransferOffer, InputEvent,
-    LinkTransport, LogicalKey, Message, MouseButton, OsType, RemoteVideoConfig, ScreenFrame,
-    PROTOCOL_VERSION,
+    LinkQuality, LinkTransport, LogicalKey, Message, MouseButton, OsType, RemoteVideoConfig,
+    ScreenFrame, TransportProtocol, MIN_COMPATIBLE_PROTOCOL_VERSION, PROTOCOL_VERSION,
 };
-use cross_remote_core::relay::connect_via_relay;
+use cross_remote_core::quic::QuicNode;
+use cross_remote_core::relay::{connect_via_relay, probe_stun_socket};
 use cross_remote_native::clipboard::ClipboardBridge;
 use cross_remote_native::encoder::AdaptiveFrameEncoder;
 use cross_remote_native::{
@@ -46,14 +48,19 @@ pub struct SessionSnapshot {
     pub peer: Option<DeviceProfile>,
     pub remote_addr: Option<String>,
     pub transport: Option<LinkTransport>,
+    pub transport_protocol: Option<TransportProtocol>,
     pub transport_label: String,
     pub is_wired: bool,
     pub rtt_ms: Option<u32>,
+    pub jitter_ms: Option<u32>,
+    pub link_quality: Option<LinkQuality>,
     pub sas_pin: Option<String>,
     pub controlling_peer: bool,
     pub peer_controlling_us: bool,
     pub remote_desktop_active: bool,
     pub relay_hosting: bool,
+    pub reconnecting: bool,
+    pub reconnect_attempt: u32,
 }
 
 impl Default for SessionSnapshot {
@@ -63,14 +70,19 @@ impl Default for SessionSnapshot {
             peer: None,
             remote_addr: None,
             transport: None,
+            transport_protocol: None,
             transport_label: "Disconnected".into(),
             is_wired: false,
             rtt_ms: None,
+            jitter_ms: None,
+            link_quality: None,
             sas_pin: None,
             controlling_peer: false,
             peer_controlling_us: false,
             remote_desktop_active: false,
             relay_hosting: false,
+            reconnecting: false,
+            reconnect_attempt: 0,
         }
     }
 }
@@ -137,17 +149,22 @@ pub struct DiagnosticsReport {
     pub os: OsType,
     pub uptime_secs: u64,
     pub tcp_listener_ok: bool,
+    pub quic_listener_ok: bool,
     pub control_port: u16,
     pub discovery_port: u16,
     pub connected: bool,
     pub transport_label: String,
+    pub transport_protocol: Option<TransportProtocol>,
     pub rtt_ms: Option<u32>,
+    pub jitter_ms: Option<u32>,
+    pub link_quality: Option<LinkQuality>,
     pub input_events_sent: u64,
     pub input_events_received: u64,
     pub frames_sent: u64,
     pub frames_dropped: u64,
     pub reconnect_count: u64,
     pub wired_upgrade_count: u64,
+    pub p2p_upgrade_count: u64,
     pub permissions: PermissionStatus,
     pub interfaces: Vec<LocalInterfaceInfo>,
     pub recent_logs: Vec<DiagnosticLogEntry>,
@@ -167,9 +184,16 @@ pub struct LocalStatus {
 
 struct ActiveSessionHandle {
     session_id: u64,
-    /// Priority lane for discrete input (clicks/keys/scroll), control, clipboard, and files.
+    peer_device_id: String,
+    established_at: Instant,
+    transport: LinkTransport,
+    protocol: TransportProtocol,
+    is_initiator: bool,
+    /// High-priority lane for discrete input (clicks/keys/scroll), control, and text clipboard.
     tx: mpsc::Sender<Message>,
-    /// Coalesced relative mouse delta accumulator (prevents 1000Hz Wi-Fi TCP packet flooding).
+    /// Isolated bulk lane (dedicated QUIC Bulk stream or lower-priority TCP lane) for files & large images.
+    bulk_tx: mpsc::Sender<Message>,
+    /// Coalesced relative mouse delta accumulator (prevents 1000Hz Wi-Fi packet flooding).
     pending_mouse_delta: Arc<std::sync::Mutex<(f64, f64)>>,
     mouse_notify: Arc<Notify>,
     /// Single-slot drop-oldest buffer for video frames (prevents Head-of-Line input lag!).
@@ -206,6 +230,13 @@ pub struct EngineState {
     pub discovery: Arc<DiscoveryService>,
     pub session_snapshot: Arc<RwLock<SessionSnapshot>>,
     active_session: Arc<Mutex<Option<ActiveSessionHandle>>>,
+    /// Serializes final glare-resolution + teardown + session commit so concurrent
+    /// incoming/outgoing attaches can never race or double-teardown.
+    session_attach_lock: Arc<Mutex<()>>,
+    /// Shared QUIC endpoint (server + client on UDP `control_port`).
+    quic_node: Arc<RwLock<Option<QuicNode>>>,
+    /// Ephemeral STUN-primed QUIC node used when upgrading a Relay session to direct P2P QUIC.
+    p2p_punch_node: Arc<Mutex<Option<(u64, QuicNode)>>>,
     next_session_id: Arc<AtomicU64>,
     pending_reverse_connect: Arc<Mutex<Option<PendingReverseConnect>>>,
     pending_pairings: Arc<Mutex<HashMap<String, oneshot::Sender<bool>>>>,
@@ -219,6 +250,9 @@ pub struct EngineState {
     outgoing_files: Arc<Mutex<HashMap<String, OutgoingFileState>>>,
     remote_capture_stop: Arc<Mutex<Option<oneshot::Sender<()>>>>,
     remote_video_cfg: Arc<RwLock<RemoteVideoConfig>>,
+    /// Remembers active viewer's `(peer_device_id, config)` across unexpected drops so
+    /// Remote Desktop resumes automatically on reconnect.
+    desired_remote_video: Arc<RwLock<Option<(String, RemoteVideoConfig)>>>,
     /// Zero-Base64 binary JPEG slot read directly by the frontend via `tauri::ipc::Response`.
     latest_remote_jpeg: Arc<RwLock<Option<Vec<u8>>>>,
     relay_host_stop: Arc<Mutex<Option<oneshot::Sender<()>>>>,
@@ -229,12 +263,18 @@ pub struct EngineState {
     outgoing_pressed_buttons: Arc<Mutex<HashSet<MouseButton>>>,
     injected_pressed_keys: Arc<Mutex<HashSet<LogicalKey>>>,
     injected_pressed_buttons: Arc<Mutex<HashSet<MouseButton>>>,
-    /// Last connected peer ID for automatic backoff reconnection on unexpected drops.
+    /// Last connected peer ID for automatic unified ConnectionSupervisor reconnection.
     last_peer_id_for_reconnect: Arc<RwLock<Option<String>>>,
     intentional_disconnect: Arc<AtomicBool>,
+    connecting_in_progress: Arc<AtomicBool>,
+    reconnect_wake: Arc<Notify>,
+    /// Smoothed RTT & RFC 3550-style jitter tracking (in milliseconds * 16 fixed-point for jitter).
+    last_rtt_sample_ms: Arc<AtomicU64>,
+    ewma_jitter_x16: Arc<AtomicU64>,
     /// Diagnostics & telemetry counters.
     started_at: Instant,
     tcp_listener_ok: Arc<AtomicBool>,
+    quic_listener_ok: Arc<AtomicBool>,
     input_events_sent: Arc<AtomicU64>,
     input_events_received: Arc<AtomicU64>,
     frames_sent: Arc<AtomicU64>,
@@ -245,6 +285,7 @@ pub struct EngineState {
     rx_bytes_per_sec: Arc<AtomicU64>,
     reconnect_count: Arc<AtomicU64>,
     wired_upgrade_count: Arc<AtomicU64>,
+    p2p_upgrade_count: Arc<AtomicU64>,
     diagnostic_logs: Arc<RwLock<VecDeque<DiagnosticLogEntry>>>,
 }
 
@@ -286,6 +327,9 @@ impl EngineState {
             discovery,
             session_snapshot: Arc::new(RwLock::new(SessionSnapshot::default())),
             active_session: Arc::new(Mutex::new(None)),
+            session_attach_lock: Arc::new(Mutex::new(())),
+            quic_node: Arc::new(RwLock::new(None)),
+            p2p_punch_node: Arc::new(Mutex::new(None)),
             next_session_id: Arc::new(AtomicU64::new(1)),
             pending_reverse_connect: Arc::new(Mutex::new(None)),
             pending_pairings: Arc::new(Mutex::new(HashMap::new())),
@@ -299,6 +343,7 @@ impl EngineState {
             outgoing_files: Arc::new(Mutex::new(HashMap::new())),
             remote_capture_stop: Arc::new(Mutex::new(None)),
             remote_video_cfg,
+            desired_remote_video: Arc::new(RwLock::new(None)),
             latest_remote_jpeg: Arc::new(RwLock::new(None)),
             relay_host_stop: Arc::new(Mutex::new(None)),
             peer_entry_state: Arc::new(Mutex::new(None)),
@@ -308,8 +353,13 @@ impl EngineState {
             injected_pressed_buttons: Arc::new(Mutex::new(HashSet::new())),
             last_peer_id_for_reconnect: Arc::new(RwLock::new(None)),
             intentional_disconnect: Arc::new(AtomicBool::new(false)),
+            connecting_in_progress: Arc::new(AtomicBool::new(false)),
+            reconnect_wake: Arc::new(Notify::new()),
+            last_rtt_sample_ms: Arc::new(AtomicU64::new(0)),
+            ewma_jitter_x16: Arc::new(AtomicU64::new(0)),
             started_at: Instant::now(),
             tcp_listener_ok: Arc::new(AtomicBool::new(false)),
+            quic_listener_ok: Arc::new(AtomicBool::new(false)),
             input_events_sent: Arc::new(AtomicU64::new(0)),
             input_events_received: Arc::new(AtomicU64::new(0)),
             frames_sent: Arc::new(AtomicU64::new(0)),
@@ -320,12 +370,24 @@ impl EngineState {
             rx_bytes_per_sec: Arc::new(AtomicU64::new(0)),
             reconnect_count: Arc::new(AtomicU64::new(0)),
             wired_upgrade_count: Arc::new(AtomicU64::new(0)),
+            p2p_upgrade_count: Arc::new(AtomicU64::new(0)),
             diagnostic_logs: Arc::new(RwLock::new(VecDeque::with_capacity(80))),
         });
 
-        engine.spawn_discovery_forwarder();
-        engine.spawn_reverse_connect_listener();
+        // Push initial saved/trusted IPs into Discovery for active unicast probing (VPN/Tailscale/school Wi-Fi)
+        {
+            let eng = engine.clone();
+            tauri::async_runtime::spawn(async move {
+                eng.sync_discovery_probe_targets().await;
+            });
+        }
+
+        engine.spawn_quic_listener();
         engine.spawn_tcp_listener();
+        engine.spawn_discovery_forwarder();
+        engine.spawn_network_watcher();
+        engine.spawn_connection_supervisor();
+        engine.spawn_reverse_connect_listener();
         engine.spawn_input_hook_loop();
         engine.spawn_clipboard_watcher();
         engine.spawn_display_watcher();
@@ -333,6 +395,29 @@ impl EngineState {
         engine.spawn_tray_monitor_loop();
 
         Ok(engine)
+    }
+
+    async fn sync_discovery_probe_targets(&self) {
+        let targets: Vec<String> = {
+            let cfg = self.config.read().await;
+            let mut list = Vec::new();
+            for sd in &cfg.saved_devices {
+                for a in &sd.addresses {
+                    list.push(a.clone());
+                }
+            }
+            for tp in &cfg.trusted_peers {
+                for a in &tp.last_known_ips {
+                    list.push(a.clone());
+                }
+            }
+            list
+        };
+        self.discovery.set_probe_targets(targets).await;
+    }
+
+    async fn current_quic_node(&self) -> Option<QuicNode> {
+        self.quic_node.read().await.clone()
     }
 
     async fn record_log(&self, level: &str, message: impl Into<String>) {
@@ -429,7 +514,6 @@ impl EngineState {
         let engine = self.clone();
         let mut rx = self.discovery.subscribe();
         tauri::async_runtime::spawn(async move {
-            let mut last_auto_attempt = Instant::now() - Duration::from_secs(30);
             let mut last_wired_upgrade = Instant::now() - Duration::from_secs(30);
 
             while let Ok(peers) = rx.recv().await {
@@ -437,9 +521,9 @@ impl EngineState {
 
                 let snap = engine.session_snapshot.read().await.clone();
 
-                // 1) Automatic Wired Hot-Upgrade: if currently on Wi-Fi/wireless and a VERIFIED wired
-                //    USB-C / Ethernet path appears for the same peer, upgrade ONLY using wired endpoints
-                //    (never fall back to Wi-Fi and never interrupt while cursor is actively crossed!).
+                // 1) Automatic Wired Hot-Upgrade: if currently on Wi-Fi/wireless/relay and a VERIFIED wired
+                //    USB-C / Ethernet path appears for the same peer, upgrade using wired endpoints
+                //    (preferring QUIC, never interrupting while cursor is actively crossed!).
                 if snap.connected
                     && !snap.is_wired
                     && !snap.controlling_peer
@@ -469,13 +553,21 @@ impl EngineState {
                                         let Ok(identity) = eng.config.read().await.identity_keypair() else {
                                             return;
                                         };
+                                        let qnode = eng.current_quic_node().await;
                                         eng.record_log(
                                             "info",
                                             format!("Verified wired link detected for {} — upgrading", dev_name),
                                         )
                                         .await;
-                                        if let Ok(conn) = connect_smart(&wired_endpoints, &identity, true).await {
-                                            if conn.transport.is_wired()
+                                        if let Ok(conn) = connect_smart_dual(
+                                            &wired_endpoints,
+                                            &identity,
+                                            true,
+                                            qnode.as_ref(),
+                                        )
+                                        .await
+                                        {
+                                            if conn.transport().is_wired()
                                                 && eng.attach_connection(conn, true, false).await.is_ok()
                                             {
                                                 eng.wired_upgrade_count.fetch_add(1, Ordering::Relaxed);
@@ -489,43 +581,203 @@ impl EngineState {
                     }
                 }
 
-                // 2) Zero-click auto-reconnect for trusted devices when disconnected
-                if !snap.connected && last_auto_attempt.elapsed() >= Duration::from_secs(10) {
-                    let (auto_reconnect, trusted_ids): (bool, Vec<(String, String)>) = {
+                // 2) If disconnected and any trusted peer just became visible, wake the
+                //    unified ConnectionSupervisor immediately (zero waiting for backoff timer!).
+                if !snap.connected && !engine.intentional_disconnect.load(Ordering::Relaxed) {
+                    let (auto_reconnect, has_trusted_online) = {
                         let cfg = engine.config.read().await;
-                        (
-                            cfg.auto_reconnect,
+                        let matched = peers.iter().any(|p| {
                             cfg.trusted_peers
                                 .iter()
-                                .map(|p| (p.device_id.clone(), p.public_key_b64.clone()))
-                                .collect(),
-                        )
+                                .any(|tp| tp.device_id == p.device_id && tp.public_key_b64 == p.public_key_b64)
+                        });
+                        (cfg.auto_reconnect, matched)
                     };
-                    if auto_reconnect && !engine.intentional_disconnect.load(Ordering::Relaxed) {
-                        if let Some(target) = peers.iter().find(|p| {
-                            trusted_ids
-                                .iter()
-                                .any(|(id, pk)| id == &p.device_id && pk == &p.public_key_b64)
-                        }) {
-                            last_auto_attempt = Instant::now();
-                            let dev_id = target.device_id.clone();
-                            let eng = engine.clone();
-                            tauri::async_runtime::spawn(async move {
-                                info!("Auto-reconnecting to trusted peer {}", dev_id);
-                                if eng.connect_discovered_peer(&dev_id).await.is_ok() {
-                                    eng.reconnect_count.fetch_add(1, Ordering::Relaxed);
-                                }
-                            });
-                        }
+                    if auto_reconnect && has_trusted_online {
+                        engine.reconnect_wake.notify_one();
                     }
                 }
             }
         });
     }
 
-    /// Handles incoming UDP ReverseConnectRequests (sent when a peer couldn't reach our TCP port
-    /// due to an inbound firewall on Public/school Wi-Fi). Initiates an outbound TCP connection
-    /// back to the requester while ALWAYS enforcing full E2EE + 6-digit SAS PIN user approval.
+    /// Watches local network interfaces every 2s so Wi-Fi transitions, sleep/wake recovery,
+    /// and USB-C/Ethernet cable plugs immediately trigger discovery + reconnection without
+    /// waiting for slow polling timers.
+    fn spawn_network_watcher(self: &Arc<Self>) {
+        let engine = self.clone();
+        tauri::async_runtime::spawn(async move {
+            let mut prev_fp = interface_fingerprint();
+            let mut interval = tokio::time::interval(Duration::from_secs(2));
+            interval.tick().await; // skip initial
+            loop {
+                interval.tick().await;
+                let cur_fp = interface_fingerprint();
+                if cur_fp != prev_fp {
+                    prev_fp = cur_fp;
+                    info!("Network interface change detected — bursting discovery & waking supervisor");
+                    engine
+                        .record_log("info", "Network change detected — refreshing discovery & routes")
+                        .await;
+                    engine.discovery.trigger_immediate_scan();
+                    if engine.session_snapshot.read().await.connected {
+                        // Probe active link immediately so QUIC migrates cleanly or a dead TCP
+                        // socket fails fast instead of waiting for the full 12s watchdog.
+                        engine
+                            .send_to_peer(Message::Ping {
+                                seq: 0,
+                                sent_at_ms: now_ms(),
+                            })
+                            .await;
+                    } else if !engine.intentional_disconnect.load(Ordering::Relaxed) {
+                        engine.reconnect_wake.notify_one();
+                    }
+                }
+            }
+        });
+    }
+
+    /// Single unified reconnection & auto-connect supervisor.
+    /// Eliminates competing reconnect loops, uses indefinite capped exponential backoff
+    /// (1s -> 2s -> 4s -> 8s -> 15s -> 30s), wakes immediately on network change or peer beacon,
+    /// and surfaces live `reconnecting` / `reconnect_attempt` telemetry to the UI.
+    fn spawn_connection_supervisor(self: &Arc<Self>) {
+        let engine = self.clone();
+        tauri::async_runtime::spawn(async move {
+            let mut attempt: u32 = 0;
+            loop {
+                let connected = engine.session_snapshot.read().await.connected;
+                let intentional = engine.intentional_disconnect.load(Ordering::Relaxed);
+                let auto_reconnect = engine.config.read().await.auto_reconnect;
+
+                if connected || intentional || !auto_reconnect {
+                    if attempt > 0 {
+                        attempt = 0;
+                        let mut snap = engine.session_snapshot.write().await;
+                        if snap.reconnecting || snap.reconnect_attempt > 0 {
+                            snap.reconnecting = false;
+                            snap.reconnect_attempt = 0;
+                            engine.emit_session(&snap);
+                        }
+                    }
+                    // Sleep until woken by disconnect, discovery, or network change (with 5s fallback)
+                    tokio::select! {
+                        _ = engine.reconnect_wake.notified() => {}
+                        _ = tokio::time::sleep(Duration::from_secs(5)) => {}
+                    }
+                    continue;
+                }
+
+                // Determine target peer: prefer last connected peer, otherwise any online trusted peer
+                let last_pid = engine.last_peer_id_for_reconnect.read().await.clone();
+                let target_peer_id = if let Some(pid) = last_pid {
+                    Some(pid)
+                } else {
+                    let peers = engine.discovery.get_peers().await;
+                    let cfg = engine.config.read().await;
+                    peers
+                        .iter()
+                        .find(|p| {
+                            cfg.trusted_peers.iter().any(|tp| {
+                                tp.device_id == p.device_id && tp.public_key_b64 == p.public_key_b64
+                            })
+                        })
+                        .map(|p| p.device_id.clone())
+                };
+
+                let Some(peer_id) = target_peer_id else {
+                    if attempt > 0 {
+                        attempt = 0;
+                        let mut snap = engine.session_snapshot.write().await;
+                        snap.reconnecting = false;
+                        snap.reconnect_attempt = 0;
+                        engine.emit_session(&snap);
+                    }
+                    tokio::select! {
+                        _ = engine.reconnect_wake.notified() => {}
+                        _ = tokio::time::sleep(Duration::from_secs(4)) => {}
+                    }
+                    continue;
+                };
+
+                // Backoff delay: 1s, 2s, 4s, 8s, 15s, 30s (capped indefinitely)
+                let delay_secs: u64 = match attempt {
+                    0 => 1,
+                    1 => 2,
+                    2 => 4,
+                    3 => 8,
+                    4 => 15,
+                    _ => 30,
+                };
+
+                let woke_early = tokio::select! {
+                    _ = engine.reconnect_wake.notified() => true,
+                    _ = tokio::time::sleep(Duration::from_secs(delay_secs)) => false,
+                };
+                if woke_early && attempt > 1 {
+                    // Network or beacon changed — reset backoff aggressiveness
+                    attempt = 0;
+                }
+
+                // Re-check state after wait
+                if engine.session_snapshot.read().await.connected
+                    || engine.intentional_disconnect.load(Ordering::Relaxed)
+                    || !engine.config.read().await.auto_reconnect
+                {
+                    continue;
+                }
+
+                // Guard against overlapping manual or concurrent reconnect calls
+                if engine
+                    .connecting_in_progress
+                    .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+                    .is_err()
+                {
+                    continue;
+                }
+
+                attempt = attempt.saturating_add(1);
+                {
+                    let mut snap = engine.session_snapshot.write().await;
+                    snap.reconnecting = true;
+                    snap.reconnect_attempt = attempt;
+                    engine.emit_session(&snap);
+                }
+
+                engine
+                    .record_log(
+                        "info",
+                        format!("Supervisor reconnect attempt #{} for peer {}...", attempt, peer_id),
+                    )
+                    .await;
+
+                // Try saved-device full cascade (Discovery -> Saved IPs -> Reverse -> Relay),
+                // falling back to direct discovered peer if not yet in saved_devices.
+                let res = match engine.connect_saved_device_internal(&peer_id).await {
+                    Ok(snap) => Ok(snap),
+                    Err(_) => engine.connect_discovered_peer_internal(&peer_id).await,
+                };
+
+                engine.connecting_in_progress.store(false, Ordering::SeqCst);
+
+                match res {
+                    Ok(snap) => {
+                        attempt = 0;
+                        engine.reconnect_count.fetch_add(1, Ordering::Relaxed);
+                        let peer_name = snap.peer.as_ref().map(|p| p.name.clone());
+                        engine.emit_toast("success", "reconnected", peer_name);
+                    }
+                    Err(err) => {
+                        debug!("Supervisor reconnect attempt #{} failed: {}", attempt, err);
+                    }
+                }
+            }
+        });
+    }
+
+    /// Handles incoming UDP ReverseConnectRequests (sent when a peer couldn't reach our port
+    /// due to an inbound firewall on Public/school Wi-Fi). Initiates an outbound QUIC/TCP
+    /// connection back to the requester while ALWAYS enforcing full E2EE + 6-digit SAS PIN consent.
     fn spawn_reverse_connect_listener(self: &Arc<Self>) {
         let engine = self.clone();
         let mut rx = self.discovery.subscribe_reverse_requests();
@@ -595,15 +847,16 @@ impl EngineState {
                             Err(_) => return,
                         }
                     };
+                    let qnode = eng.current_quic_node().await;
                     eng.record_log(
                         "info",
                         format!(
-                            "Reverse-connect requested by {} — opening outbound TCP",
+                            "Reverse-connect requested by {} — opening outbound QUIC/TCP",
                             req_name
                         ),
                     )
                     .await;
-                    match connect_smart(&endpoints, &identity, prefer_wired).await {
+                    match connect_smart_dual(&endpoints, &identity, prefer_wired, qnode.as_ref()).await {
                         Ok(conn) => {
                             if let Err(err) = eng.attach_connection(conn, true, true).await {
                                 warn!("Reverse-connect session failed: {}", err);
@@ -618,50 +871,144 @@ impl EngineState {
         });
     }
 
+    /// Self-healing QUIC (UDP) listener on `0.0.0.0:{control_port}`.
+    /// Retries binding automatically on transient startup port conflicts instead of dying permanently.
+    fn spawn_quic_listener(self: &Arc<Self>) {
+        let engine = self.clone();
+        tauri::async_runtime::spawn(async move {
+            let mut retry_secs = 1u64;
+            loop {
+                let port = engine.config.read().await.control_port;
+                let bind_addr: std::net::SocketAddr = format!("0.0.0.0:{}", port)
+                    .parse()
+                    .unwrap_or_else(|_| "0.0.0.0:24800".parse().unwrap());
+                match QuicNode::bind(bind_addr) {
+                    Ok(node) => {
+                        *engine.quic_node.write().await = Some(node.clone());
+                        engine.quic_listener_ok.store(true, Ordering::Relaxed);
+                        info!("Cross Remote QUIC multi-stream listener bound on UDP {}", bind_addr);
+                        engine
+                            .record_log("info", format!("QUIC listener active on UDP {}", bind_addr))
+                            .await;
+
+                        while let Some(incoming) = node.accept().await {
+                            let eng = engine.clone();
+                            let n = node.clone();
+                            tauri::async_runtime::spawn(async move {
+                                let identity = match eng.config.read().await.identity_keypair() {
+                                    Ok(id) => id,
+                                    Err(_) => return,
+                                };
+                                match n.accept_connection(incoming, &identity).await {
+                                    Ok(qconn) => {
+                                        if let Err(err) = eng
+                                            .attach_connection(
+                                                EstablishedTransport::Quic(qconn),
+                                                false,
+                                                false,
+                                            )
+                                            .await
+                                        {
+                                            warn!("Incoming QUIC session ended: {}", err);
+                                        }
+                                    }
+                                    Err(err) => {
+                                        warn!("Failed incoming QUIC handshake: {}", err);
+                                    }
+                                }
+                            });
+                        }
+                        engine.quic_listener_ok.store(false, Ordering::Relaxed);
+                        *engine.quic_node.write().await = None;
+                        retry_secs = 2;
+                    }
+                    Err(err) => {
+                        engine.quic_listener_ok.store(false, Ordering::Relaxed);
+                        warn!(
+                            "Failed to bind QUIC UDP listener on {} (retrying in {}s): {}",
+                            bind_addr, retry_secs, err
+                        );
+                        engine
+                            .record_log(
+                                "warn",
+                                format!("QUIC UDP bind failed on {} (retry in {}s): {}", bind_addr, retry_secs, err),
+                            )
+                            .await;
+                        tokio::time::sleep(Duration::from_secs(retry_secs)).await;
+                        retry_secs = (retry_secs * 2).min(15);
+                    }
+                }
+            }
+        });
+    }
+
+    /// Self-healing TCP fallback listener on `0.0.0.0:{control_port}`.
     fn spawn_tcp_listener(self: &Arc<Self>) {
         let engine = self.clone();
         tauri::async_runtime::spawn(async move {
-            let port = engine.config.read().await.control_port;
-            let bind_addr = format!("0.0.0.0:{}", port);
-            let listener = match TcpListener::bind(&bind_addr).await {
-                Ok(l) => {
-                    engine.tcp_listener_ok.store(true, Ordering::Relaxed);
-                    info!("Cross Remote control listener bound on {}", bind_addr);
-                    engine.record_log("info", format!("Control listener active on {}", bind_addr)).await;
-                    l
-                }
-                Err(err) => {
-                    engine.tcp_listener_ok.store(false, Ordering::Relaxed);
-                    error!("Failed to bind TCP listener on {}: {}", bind_addr, err);
-                    engine.record_log("error", format!("TCP bind failed on {}: {}", bind_addr, err)).await;
-                    return;
-                }
-            };
-
+            let mut retry_secs = 1u64;
             loop {
-                match listener.accept().await {
-                    Ok((stream, peer_addr)) => {
-                        let eng = engine.clone();
-                        tauri::async_runtime::spawn(async move {
-                            let identity = match eng.config.read().await.identity_keypair() {
-                                Ok(id) => id,
-                                Err(_) => return,
-                            };
-                            match accept_encrypted(stream, peer_addr, &identity).await {
-                                Ok(conn) => {
-                                    if let Err(err) = eng.attach_connection(conn, false, false).await {
-                                        warn!("Incoming session ended: {}", err);
-                                    }
-                                }
-                                Err(err) => {
-                                    warn!("Failed incoming handshake from {}: {}", peer_addr, err);
-                                }
-                            }
-                        });
+                let port = engine.config.read().await.control_port;
+                let bind_addr = format!("0.0.0.0:{}", port);
+                let listener = match TcpListener::bind(&bind_addr).await {
+                    Ok(l) => {
+                        engine.tcp_listener_ok.store(true, Ordering::Relaxed);
+                        info!("Cross Remote TCP fallback listener bound on {}", bind_addr);
+                        engine
+                            .record_log("info", format!("TCP listener active on {}", bind_addr))
+                            .await;
+                        l
                     }
                     Err(err) => {
-                        warn!("TCP accept error: {}", err);
-                        tokio::time::sleep(Duration::from_millis(200)).await;
+                        engine.tcp_listener_ok.store(false, Ordering::Relaxed);
+                        error!(
+                            "Failed to bind TCP listener on {} (retrying in {}s): {}",
+                            bind_addr, retry_secs, err
+                        );
+                        engine
+                            .record_log(
+                                "error",
+                                format!("TCP bind failed on {} (retry in {}s): {}", bind_addr, retry_secs, err),
+                            )
+                            .await;
+                        tokio::time::sleep(Duration::from_secs(retry_secs)).await;
+                        retry_secs = (retry_secs * 2).min(15);
+                        continue;
+                    }
+                };
+
+                loop {
+                    match listener.accept().await {
+                        Ok((stream, peer_addr)) => {
+                            let eng = engine.clone();
+                            tauri::async_runtime::spawn(async move {
+                                let identity = match eng.config.read().await.identity_keypair() {
+                                    Ok(id) => id,
+                                    Err(_) => return,
+                                };
+                                match accept_encrypted(stream, peer_addr, &identity).await {
+                                    Ok(conn) => {
+                                        if let Err(err) = eng
+                                            .attach_connection(
+                                                EstablishedTransport::Tcp(conn),
+                                                false,
+                                                false,
+                                            )
+                                            .await
+                                        {
+                                            warn!("Incoming TCP session ended: {}", err);
+                                        }
+                                    }
+                                    Err(err) => {
+                                        warn!("Failed incoming TCP handshake from {}: {}", peer_addr, err);
+                                    }
+                                }
+                            });
+                        }
+                        Err(err) => {
+                            warn!("TCP accept error: {}", err);
+                            tokio::time::sleep(Duration::from_millis(200)).await;
+                        }
                     }
                 }
             }
@@ -912,45 +1259,6 @@ impl EngineState {
         });
     }
 
-    /// Exponential backoff auto-reconnect loop launched when an active session drops unexpectedly
-    /// (e.g. Wi-Fi blip or laptop sleep/wake).
-    fn spawn_backoff_reconnect(self: &Arc<Self>, peer_id: String) {
-        let engine = self.clone();
-        tauri::async_runtime::spawn(async move {
-            let delays = [2u64, 4, 8, 12, 15];
-            for (attempt, delay) in delays.iter().enumerate() {
-                tokio::time::sleep(Duration::from_secs(*delay)).await;
-                if engine.intentional_disconnect.load(Ordering::Relaxed)
-                    || engine.session_snapshot.read().await.connected
-                {
-                    return;
-                }
-                let auto_reconnect = engine.config.read().await.auto_reconnect;
-                if !auto_reconnect {
-                    return;
-                }
-                engine
-                    .record_log(
-                        "info",
-                        format!("Reconnect attempt {} for peer {}...", attempt + 1, peer_id),
-                    )
-                    .await;
-                if engine.connect_saved_device(&peer_id).await.is_ok() {
-                    engine.reconnect_count.fetch_add(1, Ordering::Relaxed);
-                    let peer_name = engine
-                        .session_snapshot
-                        .read()
-                        .await
-                        .peer
-                        .as_ref()
-                        .map(|p| p.name.clone());
-                    engine.emit_toast("success", "reconnected", peer_name);
-                    return;
-                }
-            }
-        });
-    }
-
     async fn map_outgoing_key(&self, key: LogicalKey) -> LogicalKey {
         let cfg = self.config.read().await.smart_keymap.clone();
         let peer_os = self
@@ -1008,6 +1316,13 @@ impl EngineState {
 
     pub async fn connect_discovered_peer(self: &Arc<Self>, device_id: &str) -> Result<SessionSnapshot> {
         self.intentional_disconnect.store(false, Ordering::Relaxed);
+        self.connect_discovered_peer_internal(device_id).await
+    }
+
+    async fn connect_discovered_peer_internal(
+        self: &Arc<Self>,
+        device_id: &str,
+    ) -> Result<SessionSnapshot> {
         let peers = self.discovery.get_peers().await;
         let peer = peers
             .into_iter()
@@ -1018,62 +1333,32 @@ impl EngineState {
             let cfg = self.config.read().await;
             (cfg.identity_keypair()?, cfg.prefer_wired)
         };
+        let qnode = self.current_quic_node().await;
 
-        match connect_smart(&peer.endpoints, &identity, prefer_wired).await {
+        match connect_smart_dual(&peer.endpoints, &identity, prefer_wired, qnode.as_ref()).await {
             Ok(conn) => {
                 self.attach_connection(conn, true, false).await?;
                 Ok(self.session_snapshot.read().await.clone())
             }
             Err(direct_err) => {
-                // Direct TCP failed (common when peer's Windows Firewall blocks inbound TCP
-                // on Public/school Wi-Fi). Automatically request a reverse outbound TCP
-                // connection from the peer over LAN discovery UDP!
+                // Direct QUIC/TCP failed (common when peer's Windows Firewall blocks inbound
+                // traffic on Public/school Wi-Fi). Request a reverse outbound QUIC/TCP connection
+                // over LAN discovery UDP while preserving full E2EE + 6-digit SAS PIN consent.
                 let target_ips: Vec<String> = peer.endpoints.iter().map(|e| e.ip.clone()).collect();
                 self.record_log(
                     "warn",
                     format!(
-                        "Direct TCP to {} failed ({}); trying reverse-connect over LAN UDP",
+                        "Direct QUIC/TCP to {} failed ({}); trying reverse-connect over LAN UDP",
                         peer.name, direct_err
                     ),
                 )
                 .await;
 
-                let (arrived_tx, arrived_rx) = oneshot::channel::<()>();
-                let (wait_tx, wait_rx) = oneshot::channel::<Result<SessionSnapshot>>();
-                *self.pending_reverse_connect.lock().await = Some(PendingReverseConnect {
-                    target_device_id: peer.device_id.clone(),
-                    started_at: Instant::now(),
-                    arrived_tx: Some(arrived_tx),
-                    connected_tx: Some(wait_tx),
-                });
-
-                let _ = self
-                    .discovery
-                    .send_reverse_connect_request(&peer.device_id, &target_ips)
-                    .await;
-
-                // Phase 1: wait up to 6s for the peer's outbound TCP reverse connection to arrive.
-                // Phase 2: once arrived, allow up to 68s for 6-digit SAS PIN pairing approval.
-                if tokio::time::timeout(Duration::from_secs(6), arrived_rx)
+                if let Some(res) = self
+                    .try_reverse_connect(&peer.device_id, &target_ips, Duration::from_secs(6))
                     .await
-                    .is_ok()
                 {
-                    match tokio::time::timeout(Duration::from_secs(68), wait_rx).await {
-                        Ok(Ok(Ok(snap))) => return Ok(snap),
-                        Ok(Ok(Err(err))) => return Err(err),
-                        _ => {}
-                    }
-                }
-
-                // Clear stale pending reverse-connect waiter if it's still ours
-                {
-                    let mut guard = self.pending_reverse_connect.lock().await;
-                    if guard
-                        .as_ref()
-                        .is_some_and(|p| p.target_device_id == peer.device_id)
-                    {
-                        *guard = None;
-                    }
+                    return res;
                 }
 
                 bail!(
@@ -1083,6 +1368,47 @@ impl EngineState {
                 );
             }
         }
+    }
+
+    async fn try_reverse_connect(
+        &self,
+        target_device_id: &str,
+        target_ips: &[String],
+        arrive_timeout: Duration,
+    ) -> Option<Result<SessionSnapshot>> {
+        let (arrived_tx, arrived_rx) = oneshot::channel::<()>();
+        let (wait_tx, wait_rx) = oneshot::channel::<Result<SessionSnapshot>>();
+        *self.pending_reverse_connect.lock().await = Some(PendingReverseConnect {
+            target_device_id: target_device_id.to_string(),
+            started_at: Instant::now(),
+            arrived_tx: Some(arrived_tx),
+            connected_tx: Some(wait_tx),
+        });
+
+        let _ = self
+            .discovery
+            .send_reverse_connect_request(target_device_id, target_ips)
+            .await;
+
+        // Phase 1: wait for the peer's outbound reverse connection to arrive.
+        // Phase 2: once arrived, allow up to 68s for 6-digit SAS PIN pairing approval.
+        if tokio::time::timeout(arrive_timeout, arrived_rx)
+            .await
+            .is_ok()
+        {
+            if let Ok(Ok(res)) = tokio::time::timeout(Duration::from_secs(68), wait_rx).await {
+                return Some(res);
+            }
+        }
+
+        let mut guard = self.pending_reverse_connect.lock().await;
+        if guard
+            .as_ref()
+            .is_some_and(|p| p.target_device_id == target_device_id)
+        {
+            *guard = None;
+        }
+        None
     }
 
     pub async fn connect_manual_ip(self: &Arc<Self>, address: &str) -> Result<SessionSnapshot> {
@@ -1102,7 +1428,15 @@ impl EngineState {
             .unwrap_or(LinkTransport::Unknown);
 
         let identity = self.config.read().await.identity_keypair()?;
-        let conn = connect_direct_addr(&full_addr, transport, &identity, Duration::from_secs(5)).await?;
+        let qnode = self.current_quic_node().await;
+        let conn = connect_direct_dual(
+            &full_addr,
+            transport,
+            &identity,
+            Duration::from_secs(5),
+            qnode.as_ref(),
+        )
+        .await?;
         self.attach_connection(conn, true, false).await?;
         Ok(self.session_snapshot.read().await.clone())
     }
@@ -1115,7 +1449,8 @@ impl EngineState {
         self.intentional_disconnect.store(false, Ordering::Relaxed);
         let identity = self.config.read().await.identity_keypair()?;
         let conn = connect_via_relay(relay_addr, room_code, false, &identity).await?;
-        self.attach_connection(conn, true, false).await?;
+        self.attach_connection(EstablishedTransport::Tcp(conn), true, false)
+            .await?;
         let snap = self.session_snapshot.read().await.clone();
         if let Some(peer) = &snap.peer {
             let mut cfg = self.config.write().await;
@@ -1147,6 +1482,7 @@ impl EngineState {
             cfg.clone()
         };
         let _ = self.app.emit("config-updated", &updated);
+        self.sync_discovery_probe_targets().await;
         Ok(updated)
     }
 
@@ -1158,11 +1494,16 @@ impl EngineState {
             cfg.clone()
         };
         let _ = self.app.emit("config-updated", &updated);
+        self.sync_discovery_probe_targets().await;
         Ok(updated)
     }
 
     pub async fn connect_saved_device(self: &Arc<Self>, id: &str) -> Result<SessionSnapshot> {
         self.intentional_disconnect.store(false, Ordering::Relaxed);
+        self.connect_saved_device_internal(id).await
+    }
+
+    async fn connect_saved_device_internal(self: &Arc<Self>, id: &str) -> Result<SessionSnapshot> {
         let saved = self
             .config
             .read()
@@ -1173,9 +1514,10 @@ impl EngineState {
             .cloned()
             .context("saved device not found")?;
 
+        // 1) If peer is currently discovered online, use fresh verified endpoints (QUIC -> TCP -> Reverse)
         let peers = self.discovery.get_peers().await;
         if peers.iter().any(|p| p.device_id == saved.id) {
-            if let Ok(snap) = self.connect_discovered_peer(&saved.id).await {
+            if let Ok(snap) = self.connect_discovered_peer_internal(&saved.id).await {
                 return Ok(snap);
             }
         }
@@ -1184,8 +1526,10 @@ impl EngineState {
             let cfg = self.config.read().await;
             (cfg.identity_keypair()?, cfg.prefer_wired, cfg.control_port)
         };
+        let qnode = self.current_quic_node().await;
 
         let mut endpoints: Vec<DiscoveredEndpoint> = Vec::new();
+        let mut saved_ips: Vec<String> = Vec::new();
         for raw in &saved.addresses {
             let trimmed = raw.trim();
             if trimmed.is_empty() || trimmed.starts_with("relay://") {
@@ -1200,6 +1544,7 @@ impl EngineState {
                 .parse::<std::net::Ipv4Addr>()
                 .map(|v4| classify_interface("", v4))
                 .unwrap_or(LinkTransport::Unknown);
+            saved_ips.push(ip.clone());
             endpoints.push(DiscoveredEndpoint {
                 ip,
                 port,
@@ -1209,9 +1554,10 @@ impl EngineState {
             });
         }
 
+        // 2) Try saved LAN/USB/VPN IPs directly (QUIC primary + TCP fallback)
         let mut last_err: Option<anyhow::Error> = None;
         if !endpoints.is_empty() {
-            match connect_smart(&endpoints, &identity, prefer_wired).await {
+            match connect_smart_dual(&endpoints, &identity, prefer_wired, qnode.as_ref()).await {
                 Ok(conn) => {
                     self.attach_connection(conn, true, false).await?;
                     return Ok(self.session_snapshot.read().await.clone());
@@ -1220,8 +1566,18 @@ impl EngineState {
                     last_err = Some(err);
                 }
             }
+
+            // 3) Unicast UDP reverse-connect fallback to saved IPs (works across routed VLAN/VPN
+            //    or broadcast-blocked Wi-Fi even if the peer wasn't discovered via broadcast!)
+            if let Some(Ok(snap)) = self
+                .try_reverse_connect(&saved.id, &saved_ips, Duration::from_secs(4))
+                .await
+            {
+                return Ok(snap);
+            }
         }
 
+        // 4) Cloud Relay fallback
         if let (Some(relay_addr), Some(room_code)) =
             (saved.relay_server.as_deref(), saved.relay_room_code.as_deref())
         {
@@ -1233,6 +1589,9 @@ impl EngineState {
         Err(last_err.unwrap_or_else(|| anyhow::anyhow!("device is offline or unreachable")))
     }
 
+    /// Persistent Always-On Relay Host supervisor:
+    /// Keeps the host registered on the relay server across disconnects, idle expirations,
+    /// and relay restarts until the user explicitly calls `stop_relay_hosting()`.
     pub async fn start_relay_hosting(self: &Arc<Self>) -> Result<()> {
         self.stop_relay_hosting().await;
         let (relay_addr, room_code, identity) = {
@@ -1254,20 +1613,80 @@ impl EngineState {
 
         let engine = self.clone();
         tauri::async_runtime::spawn(async move {
-            tokio::select! {
-                _ = &mut stop_rx => {
-                    info!("Relay host waiting cancelled");
+            let mut backoff_secs = 2u64;
+            loop {
+                if stop_rx.try_recv().is_ok() {
+                    info!("Relay persistent host cancelled");
+                    break;
                 }
-                res = connect_via_relay(&relay_addr, &room_code, true, &identity) => {
-                    match res {
-                        Ok(conn) => {
-                            if let Err(err) = engine.attach_connection(conn, false, false).await {
-                                warn!("Relay hosted session failed: {}", err);
-                            }
+
+                // Wait quietly while an active session is already connected
+                if engine.session_snapshot.read().await.connected {
+                    tokio::select! {
+                        _ = &mut stop_rx => {
+                            info!("Relay persistent host cancelled");
+                            break;
                         }
-                        Err(err) => {
-                            warn!("Relay host error: {}", err);
-                            let _ = engine.app.emit("engine-error", format!("Relay error: {}", err));
+                        _ = tokio::time::sleep(Duration::from_secs(2)) => continue,
+                    }
+                }
+
+                // Refresh relay_addr & room_code dynamically in case user updated settings
+                let (cur_relay_addr, cur_room_code) = {
+                    let cfg = engine.config.read().await;
+                    (
+                        if cfg.relay_server_addr.trim().is_empty() {
+                            relay_addr.clone()
+                        } else {
+                            cfg.relay_server_addr.clone()
+                        },
+                        if cfg.relay_room_code.trim().is_empty() {
+                            room_code.clone()
+                        } else {
+                            cfg.relay_room_code.clone()
+                        },
+                    )
+                };
+
+                engine
+                    .record_log(
+                        "info",
+                        format!("Relay host waiting on {} (room {})", cur_relay_addr, cur_room_code),
+                    )
+                    .await;
+
+                tokio::select! {
+                    _ = &mut stop_rx => {
+                        info!("Relay persistent host cancelled");
+                        break;
+                    }
+                    res = connect_via_relay(&cur_relay_addr, &cur_room_code, true, &identity) => {
+                        match res {
+                            Ok(conn) => {
+                                backoff_secs = 2;
+                                if let Err(err) = engine
+                                    .attach_connection(EstablishedTransport::Tcp(conn), false, false)
+                                    .await
+                                {
+                                    warn!("Relay hosted session failed: {}", err);
+                                }
+                                // Brief pause before re-registering room once session ends
+                                tokio::select! {
+                                    _ = &mut stop_rx => break,
+                                    _ = tokio::time::sleep(Duration::from_secs(2)) => {}
+                                }
+                            }
+                            Err(err) => {
+                                warn!("Relay host error (retrying in {}s): {}", backoff_secs, err);
+                                engine
+                                    .record_log("warn", format!("Relay host retry in {}s: {}", backoff_secs, err))
+                                    .await;
+                                tokio::select! {
+                                    _ = &mut stop_rx => break,
+                                    _ = tokio::time::sleep(Duration::from_secs(backoff_secs)) => {}
+                                }
+                                backoff_secs = (backoff_secs * 2).min(20);
+                            }
                         }
                     }
                 }
@@ -1308,21 +1727,83 @@ impl EngineState {
         self.reclaim_local_cursor(None).await;
     }
 
-    async fn attach_connection(
-        self: &Arc<Self>,
-        conn: EstablishedConnection,
-        tcp_is_initiator: bool,
+    fn attach_connection<'a>(
+        self: &'a Arc<Self>,
+        conn: EstablishedTransport,
+        is_initiator: bool,
         is_reverse_dial: bool,
-    ) -> Result<()> {
-        let EstablishedConnection {
-            stream,
-            cipher,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<()>> + Send + 'a>> {
+        Box::pin(async move {
+        let protocol = conn.protocol();
+        let (
+            mut read_half,
+            mut write_half,
+            mut enc_tx,
+            mut enc_rx,
+            sas_pin,
+            peer_pub_b64,
             remote_addr,
             mut transport,
-        } = conn;
-
-        let (mut enc_tx, mut enc_rx, sas_pin, peer_pub_b64) = cipher.split();
-        let (mut read_half, mut write_half) = stream.into_split();
+            quic_extras,
+        ): (
+            Box<dyn tokio::io::AsyncRead + Unpin + Send>,
+            Box<dyn tokio::io::AsyncWrite + Unpin + Send>,
+            cross_remote_core::crypto::EncryptedSender,
+            cross_remote_core::crypto::EncryptedReceiver,
+            String,
+            String,
+            String,
+            LinkTransport,
+            Option<(
+                quinn::Connection,
+                quinn::SendStream,
+                quinn::RecvStream,
+                cross_remote_core::crypto::EncryptedSender,
+                cross_remote_core::crypto::EncryptedReceiver,
+                cross_remote_core::crypto::MediaEncryptor,
+                cross_remote_core::crypto::MediaDecryptor,
+            )>,
+        ) = match conn {
+            EstablishedTransport::Quic(q) => {
+                let (bulk_tx_c, bulk_rx_c) = q.cipher.derive_bulk_pair()?;
+                let (media_enc, media_dec) = q.cipher.derive_media_pair()?;
+                let (c_tx, c_rx, sas, pk) = q.cipher.split();
+                (
+                    Box::new(q.control_recv),
+                    Box::new(q.control_send),
+                    c_tx,
+                    c_rx,
+                    sas,
+                    pk,
+                    q.remote_addr,
+                    q.transport,
+                    Some((
+                        q.connection,
+                        q.bulk_send,
+                        q.bulk_recv,
+                        bulk_tx_c,
+                        bulk_rx_c,
+                        media_enc,
+                        media_dec,
+                    )),
+                )
+            }
+            EstablishedTransport::Tcp(t) => {
+                let (c_tx, c_rx, sas, pk) = t.cipher.split();
+                let (r, w) = t.stream.into_split();
+                (
+                    Box::new(r),
+                    Box::new(w),
+                    c_tx,
+                    c_rx,
+                    sas,
+                    pk,
+                    t.remote_addr,
+                    t.transport,
+                    None,
+                )
+            }
+        };
 
         let my_profile = {
             let mut p = self.local_profile.write().await;
@@ -1330,58 +1811,80 @@ impl EngineState {
             p.clone()
         };
 
-        let (peer_profile, peer_link_transport) = if tcp_is_initiator {
-            enc_tx
-                .send(
+        // Check trust by authenticated X25519 static public key BEFORE sending Hello so
+        // BOTH sides report honest `trusted_already` (eliminates one-way trust 65s deadlock!).
+        let local_trusted_by_key = self
+            .config
+            .read()
+            .await
+            .is_public_key_trusted(&peer_pub_b64);
+
+        let (peer_profile, peer_link_transport, peer_trusted_already) = if is_initiator {
+            tokio::time::timeout(
+                Duration::from_secs(5),
+                enc_tx.send(
                     &mut write_half,
                     &Message::Hello {
                         profile: my_profile.clone(),
-                        trusted_already: false,
+                        trusted_already: local_trusted_by_key,
                         link_transport: transport,
                     },
-                )
-                .await?;
-            match enc_rx.recv(&mut read_half).await? {
+                ),
+            )
+            .await
+            .context("Hello send timed out")??;
+            match tokio::time::timeout(Duration::from_secs(5), enc_rx.recv(&mut read_half))
+                .await
+                .context("Hello recv timed out")??
+            {
                 Message::Hello {
                     profile,
+                    trusted_already,
                     link_transport,
-                    ..
-                } => (profile, link_transport),
+                } => (profile, link_transport, trusted_already),
                 other => bail!("expected Hello from peer, got {:?}", other),
             }
         } else {
-            let (incoming, incoming_transport) = match enc_rx.recv(&mut read_half).await? {
-                Message::Hello {
-                    profile,
-                    link_transport,
-                    ..
-                } => (profile, link_transport),
-                other => bail!("expected Hello from initiator, got {:?}", other),
-            };
-            enc_tx
-                .send(
+            let (incoming, incoming_transport, incoming_trusted) =
+                match tokio::time::timeout(Duration::from_secs(5), enc_rx.recv(&mut read_half))
+                    .await
+                    .context("Hello recv timed out")??
+                {
+                    Message::Hello {
+                        profile,
+                        trusted_already,
+                        link_transport,
+                    } => (profile, link_transport, trusted_already),
+                    other => bail!("expected Hello from initiator, got {:?}", other),
+                };
+            let local_trusted_exact = self
+                .config
+                .read()
+                .await
+                .is_peer_trusted(&incoming.device_id, &peer_pub_b64);
+            tokio::time::timeout(
+                Duration::from_secs(5),
+                enc_tx.send(
                     &mut write_half,
                     &Message::Hello {
                         profile: my_profile.clone(),
-                        trusted_already: self
-                            .config
-                            .read()
-                            .await
-                            .is_peer_trusted(&incoming.device_id, &peer_pub_b64),
+                        trusted_already: local_trusted_exact,
                         link_transport: transport,
                     },
-                )
-                .await?;
-            (incoming, incoming_transport)
+                ),
+            )
+            .await
+            .context("Hello reply timed out")??;
+            (incoming, incoming_transport, incoming_trusted)
         };
 
         if transport == LinkTransport::Unknown && peer_link_transport != LinkTransport::Unknown {
             transport = peer_link_transport;
         }
 
-        // Check whether this incoming TCP connection answers a ReverseConnectRequest we sent
+        // Check whether this incoming connection answers a ReverseConnectRequest we sent
         let mut reverse_connected_tx: Option<oneshot::Sender<Result<SessionSnapshot>>> = None;
-        if !tcp_is_initiator {
+        if !is_initiator {
             let mut guard = self.pending_reverse_connect.lock().await;
             if let Some(pending) = guard.as_mut() {
                 if pending.target_device_id == peer_profile.device_id
@@ -1396,7 +1899,13 @@ impl EngineState {
             }
         }
 
-        if peer_profile.protocol_version != PROTOCOL_VERSION {
+        if peer_profile.device_id == my_profile.device_id {
+            bail!("Cannot connect to this computer itself");
+        }
+
+        if peer_profile.protocol_version < MIN_COMPATIBLE_PROTOCOL_VERSION
+            || peer_profile.protocol_version > PROTOCOL_VERSION
+        {
             let err_msg = format!(
                 "App version mismatch (local protocol v{}, {} uses v{}). Please update Cross Remote to the latest version on both computers.",
                 PROTOCOL_VERSION,
@@ -1415,20 +1924,24 @@ impl EngineState {
             .await
             .is_peer_trusted(&peer_profile.device_id, &peer_pub_b64);
 
-        // Determine who must display the Accept/Decline pairing dialog when untrusted:
-        // - Direct TCP: the TCP listener (!tcp_is_initiator) approves.
-        // - Reverse-connect: the reverse TCP dialer (is_reverse_dial) approves so the user
-        //   whose device was requested ALWAYS gives explicit consent with the 6-digit SAS PIN!
-        let local_approves_pairing = if is_reverse_dial {
+        let local_approves_default = if is_reverse_dial {
             true
         } else if reverse_connected_tx.is_some() {
             false
         } else {
-            !tcp_is_initiator
+            !is_initiator
         };
 
-        if !already_trusted {
-            if local_approves_pairing {
+        let pairing_action = resolve_pairing_action(
+            already_trusted,
+            peer_trusted_already,
+            peer_profile.protocol_version,
+            local_approves_default,
+        );
+
+        match pairing_action {
+            PairingAction::NoPairingNeeded => {}
+            PairingAction::PromptLocal => {
                 let request_id = Uuid::new_v4().to_string();
                 let (decision_tx, decision_rx) = oneshot::channel::<bool>();
                 self.pending_pairings
@@ -1466,7 +1979,8 @@ impl EngineState {
                 if !approved {
                     bail!("pairing declined by local user");
                 }
-            } else {
+            }
+            PairingAction::WaitForPeer => {
                 let _ = self.app.emit(
                     "pairing-outbound-pin",
                     serde_json::json!({
@@ -1495,7 +2009,9 @@ impl EngineState {
                     }
                 }
             }
+        }
 
+        if !already_trusted {
             let mut cfg = self.config.write().await;
             cfg.trust_peer(TrustedPeer {
                 device_id: peer_profile.device_id.clone(),
@@ -1562,7 +2078,66 @@ impl EngineState {
             }
         }
 
-        // Only tear down the previous session AFTER the new connection has passed E2EE & pairing!
+        // Critical serialized commit section: glare tie-breaker + teardown + atomic session swap!
+        let _attach_guard = self.session_attach_lock.lock().await;
+        let mut upgraded_from_relay = false;
+        {
+            let active_guard = self.active_session.lock().await;
+            if let Some(existing) = active_guard.as_ref() {
+                let decision = decide_session_replacement(
+                    &existing.peer_device_id,
+                    &peer_profile.device_id,
+                    existing.transport,
+                    existing.protocol,
+                    existing.is_initiator,
+                    existing.established_at.elapsed().as_millis() as u64,
+                    transport,
+                    protocol,
+                    is_initiator,
+                    &my_profile.device_id,
+                );
+                match decision {
+                    SessionReplaceDecision::RejectGlareDuplicate => {
+                        info!(
+                            "Closing duplicate/glare {:?}/{} link for {} (keeping existing {:?}/{})",
+                            transport,
+                            protocol.label(),
+                            peer_profile.name,
+                            existing.transport,
+                            existing.protocol.label()
+                        );
+                        self.record_log(
+                            "info",
+                            format!(
+                                "Resolved simultaneous connect for {} — kept existing {}/{}",
+                                peer_profile.name,
+                                existing.transport.label(),
+                                existing.protocol.label()
+                            ),
+                        )
+                        .await;
+                        if let Some((qconn, _, _, _, _, _, _)) = quic_extras {
+                            qconn.close(0u32.into(), b"glare-duplicate");
+                        }
+                        if let Some(tx) = reverse_connected_tx.take() {
+                            let snap = self.session_snapshot.read().await.clone();
+                            let _ = tx.send(Ok(snap));
+                        }
+                        return Ok(());
+                    }
+                    SessionReplaceDecision::ReplaceUpgrade => {
+                        if existing.transport == LinkTransport::Relay
+                            && transport != LinkTransport::Relay
+                        {
+                            upgraded_from_relay = true;
+                        }
+                    }
+                    SessionReplaceDecision::ReplaceNormal => {}
+                }
+            }
+        }
+
+        // Only tear down the previous session AFTER E2EE, pairing, AND glare resolution succeed!
         self.teardown_current_session().await;
 
         // Clean up any legacy phantom "default-peer" placement entries
@@ -1631,13 +2206,19 @@ impl EngineState {
             };
             let _ = self.app.emit("config-updated", &updated_cfg);
         }
+        self.sync_discovery_probe_targets().await;
 
         *self.last_peer_id_for_reconnect.write().await = Some(peer_profile.device_id.clone());
+        self.intentional_disconnect.store(false, Ordering::Relaxed);
         self.discovery.set_low_power_mode(true);
+        self.last_rtt_sample_ms.store(0, Ordering::Relaxed);
+        self.ewma_jitter_x16.store(0, Ordering::Relaxed);
+
         self.record_log(
             "info",
             format!(
-                "Connected to {} via {} ({})",
+                "Connected ({}) to {} via {} ({})",
+                protocol.label(),
                 peer_profile.name,
                 transport.label(),
                 remote_addr
@@ -1645,14 +2226,20 @@ impl EngineState {
         )
         .await;
 
+        if upgraded_from_relay {
+            self.p2p_upgrade_count.fetch_add(1, Ordering::Relaxed);
+            self.emit_toast("success", "p2p_upgraded", Some(peer_profile.name.clone()));
+        }
+
         // Multi-tier priority lanes:
-        // 1) Heartbeat lane (Ping/Pong - never starved)
-        // 2) Discrete control/click/key/clipboard/file lane
-        // 3) Coalesced relative mouse delta slot (eliminates 1000Hz Wi-Fi TCP bufferbloat)
-        // 4) Single-slot drop-oldest video frame lane
+        // - QUIC: Control Bi-Stream (Heartbeat > Control/Input > Mouse), Isolated Bulk Bi-Stream
+        //   (Files & large images), Per-Frame Media Uni-Streams (zero HoL blocking!)
+        // - TCP Fallback: Hardened single-stream writer (Heartbeat > Control/Input > Mouse > Bulk > Video)
+        //   with 256 KiB SO_SNDBUF + 5s write timeout.
         let session_id = self.next_session_id.fetch_add(1, Ordering::SeqCst);
         let (ping_tx, mut ping_rx) = mpsc::channel::<Message>(32);
         let (msg_tx, mut msg_rx) = mpsc::channel::<Message>(256);
+        let (bulk_tx, mut bulk_rx) = mpsc::channel::<Message>(128);
         let pending_mouse_delta = Arc::new(std::sync::Mutex::new((0.0f64, 0.0f64)));
         let mouse_notify = Arc::new(Notify::new());
         let latest_frame = Arc::new(Mutex::new(None::<ScreenFrame>));
@@ -1661,7 +2248,13 @@ impl EngineState {
 
         *self.active_session.lock().await = Some(ActiveSessionHandle {
             session_id,
+            peer_device_id: peer_profile.device_id.clone(),
+            established_at: Instant::now(),
+            transport,
+            protocol,
+            is_initiator,
             tx: msg_tx.clone(),
+            bulk_tx: bulk_tx.clone(),
             pending_mouse_delta: pending_mouse_delta.clone(),
             mouse_notify: mouse_notify.clone(),
             latest_frame: latest_frame.clone(),
@@ -1675,15 +2268,23 @@ impl EngineState {
             snap.peer = Some(peer_profile.clone());
             snap.remote_addr = Some(remote_addr.clone());
             snap.transport = Some(transport);
-            snap.transport_label = transport.label().to_string();
+            snap.transport_protocol = Some(protocol);
+            snap.transport_label = format!("{} ({})", transport.label(), protocol.label());
             snap.is_wired = transport.is_wired();
+            snap.rtt_ms = None;
+            snap.jitter_ms = None;
+            snap.link_quality = None;
             snap.sas_pin = Some(sas_pin);
             snap.controlling_peer = false;
             snap.peer_controlling_us = false;
             snap.remote_desktop_active = false;
+            snap.reconnecting = false;
+            snap.reconnect_attempt = 0;
             self.emit_session(&snap);
             snap.clone()
         };
+
+        drop(_attach_guard);
 
         if let Some(tx) = reverse_connected_tx.take() {
             let _ = tx.send(Ok(snapshot_clone));
@@ -1692,7 +2293,7 @@ impl EngineState {
         let is_logical_initiator = if is_reverse_dial {
             false
         } else {
-            tcp_is_initiator
+            is_initiator
         };
         if is_logical_initiator {
             let placement_opt = self
@@ -1716,6 +2317,22 @@ impl EngineState {
             }
         }
 
+        // Seamless Remote Desktop auto-resume: if the user had Remote Desktop open for this
+        // peer before an unexpected drop or Wired/P2P hot-upgrade, restore streaming immediately!
+        {
+            let desired_opt = self.desired_remote_video.read().await.clone();
+            if let Some((desired_pid, desired_cfg)) = desired_opt {
+                if desired_pid == peer_profile.device_id {
+                    let _ = msg_tx.send(Message::StartRemoteDesktop(desired_cfg)).await;
+                    let mut snap = self.session_snapshot.write().await;
+                    snap.remote_desktop_active = true;
+                    self.emit_session(&snap);
+                    self.record_log("info", "Auto-resumed Remote Desktop stream on reconnected session")
+                        .await;
+                }
+            }
+        }
+
         // Reset session traffic counters on new session
         self.bytes_sent.store(0, Ordering::Relaxed);
         self.bytes_recv.store(0, Ordering::Relaxed);
@@ -1723,112 +2340,7 @@ impl EngineState {
         self.rx_bytes_per_sec.store(0, Ordering::Relaxed);
         self.refresh_tray_now().await;
 
-        // Priority-biased writer task: Heartbeat > Discrete Control/Clicks/Keys > Coalesced Mouse > Video
-        let writer_mouse_delta = pending_mouse_delta.clone();
-        let writer_mouse_notify = mouse_notify.clone();
-        let writer_frame_slot = latest_frame.clone();
-        let writer_notify = frame_notify.clone();
-        let writer_frames_sent = self.frames_sent.clone();
-        let writer_bytes_sent = self.bytes_sent.clone();
-        let writer_handle = tauri::async_runtime::spawn(async move {
-            loop {
-                tokio::select! {
-                    biased;
-                    maybe_ping = ping_rx.recv() => {
-                        let Some(msg) = maybe_ping else { break };
-                        match enc_tx.send_counted(&mut write_half, &msg).await {
-                            Ok(n) => {
-                                writer_bytes_sent.fetch_add(n as u64, Ordering::Relaxed);
-                            }
-                            Err(err) => {
-                                debug!("Heartbeat writer closed: {}", err);
-                                break;
-                            }
-                        }
-                    }
-                    maybe_msg = msg_rx.recv() => {
-                        let Some(msg) = maybe_msg else { break };
-                        // Flush any accumulated mouse delta right before a click/scroll/key so
-                        // button presses land at the exact latest cursor position!
-                        if matches!(
-                            msg,
-                            Message::Input(InputEvent::MouseButton { .. })
-                                | Message::Input(InputEvent::MouseScroll { .. })
-                                | Message::LeaveScreen { .. }
-                        ) {
-                            let (dx, dy) = {
-                                let mut d = writer_mouse_delta.lock().unwrap_or_else(|e| e.into_inner());
-                                let vals = *d;
-                                *d = (0.0, 0.0);
-                                vals
-                            };
-                            if dx != 0.0 || dy != 0.0 {
-                                match enc_tx
-                                    .send_counted(&mut write_half, &Message::Input(InputEvent::MouseMoveRel { dx, dy }))
-                                    .await
-                                {
-                                    Ok(n) => {
-                                        writer_bytes_sent.fetch_add(n as u64, Ordering::Relaxed);
-                                    }
-                                    Err(err) => {
-                                        debug!("Mouse flush before button closed: {}", err);
-                                        break;
-                                    }
-                                }
-                            }
-                        }
-                        match enc_tx.send_counted(&mut write_half, &msg).await {
-                            Ok(n) => {
-                                writer_bytes_sent.fetch_add(n as u64, Ordering::Relaxed);
-                            }
-                            Err(err) => {
-                                debug!("Priority writer closed: {}", err);
-                                break;
-                            }
-                        }
-                    }
-                    _ = writer_mouse_notify.notified() => {
-                        let (dx, dy) = {
-                            let mut d = writer_mouse_delta.lock().unwrap_or_else(|e| e.into_inner());
-                            let vals = *d;
-                            *d = (0.0, 0.0);
-                            vals
-                        };
-                        if dx != 0.0 || dy != 0.0 {
-                            match enc_tx
-                                .send_counted(&mut write_half, &Message::Input(InputEvent::MouseMoveRel { dx, dy }))
-                                .await
-                            {
-                                Ok(n) => {
-                                    writer_bytes_sent.fetch_add(n as u64, Ordering::Relaxed);
-                                }
-                                Err(err) => {
-                                    debug!("Mouse writer closed: {}", err);
-                                    break;
-                                }
-                            }
-                        }
-                    }
-                    _ = writer_notify.notified() => {
-                        let frame_opt = writer_frame_slot.lock().await.take();
-                        if let Some(frame) = frame_opt {
-                            match enc_tx.send_counted(&mut write_half, &Message::ScreenFrame(frame)).await {
-                                Ok(n) => {
-                                    writer_bytes_sent.fetch_add(n as u64, Ordering::Relaxed);
-                                }
-                                Err(err) => {
-                                    debug!("Video writer closed: {}", err);
-                                    break;
-                                }
-                            }
-                            writer_frames_sent.fetch_add(1, Ordering::Relaxed);
-                        }
-                    }
-                }
-            }
-        });
-
-        // Heartbeat + 12s dead-peer watchdog (resilient to campus/public Wi-Fi jitter spikes)
+        // Shared Heartbeat + 12s dead-peer watchdog
         let last_pong_ms = Arc::new(AtomicU64::new(now_ms()));
         let (watchdog_tx, mut watchdog_rx) = oneshot::channel::<()>();
         let hb_ping_tx = ping_tx.clone();
@@ -1840,7 +2352,10 @@ impl EngineState {
                 interval.tick().await;
                 let silent_ms = now_ms().saturating_sub(ping_pong_ref.load(Ordering::Relaxed));
                 if silent_ms > 12_000 {
-                    warn!("Peer heartbeat timed out ({}ms silent) — closing dead session", silent_ms);
+                    warn!(
+                        "Peer heartbeat timed out ({}ms silent) — closing dead session",
+                        silent_ms
+                    );
                     let _ = watchdog_tx.send(());
                     break;
                 }
@@ -1858,12 +2373,360 @@ impl EngineState {
             }
         });
 
-        // Reader task (guarded by `session_id` so a replaced session NEVER cleans up a newer session!)
+        let mut sibling_handles: Vec<tauri::async_runtime::JoinHandle<()>> = vec![ping_handle];
+        let mut quic_conn_for_close: Option<quinn::Connection> = None;
+        let writer_failed = Arc::new(Notify::new());
+
+        if let Some((
+            qconn,
+            mut bulk_send,
+            mut bulk_recv,
+            mut bulk_enc_tx,
+            mut bulk_enc_rx,
+            media_enc,
+            media_dec,
+        )) = quic_extras
+        {
+            quic_conn_for_close = Some(qconn.clone());
+
+            // 1) QUIC Control/Input Writer (completely isolated from Bulk & Video!)
+            let writer_mouse_delta = pending_mouse_delta.clone();
+            let writer_mouse_notify = mouse_notify.clone();
+            let writer_bytes_sent = self.bytes_sent.clone();
+            let wf_ctrl = writer_failed.clone();
+            sibling_handles.push(tauri::async_runtime::spawn(async move {
+                loop {
+                    tokio::select! {
+                        biased;
+                        maybe_ping = ping_rx.recv() => {
+                            let Some(msg) = maybe_ping else { break };
+                            match tokio::time::timeout(
+                                Duration::from_secs(5),
+                                enc_tx.send_counted(&mut write_half, &msg),
+                            ).await {
+                                Ok(Ok(n)) => { writer_bytes_sent.fetch_add(n as u64, Ordering::Relaxed); }
+                                _ => { wf_ctrl.notify_one(); break; }
+                            }
+                        }
+                        maybe_msg = msg_rx.recv() => {
+                            let Some(msg) = maybe_msg else { break };
+                            if matches!(
+                                msg,
+                                Message::Input(InputEvent::MouseButton { .. })
+                                    | Message::Input(InputEvent::MouseScroll { .. })
+                                    | Message::LeaveScreen { .. }
+                            ) {
+                                let (dx, dy) = {
+                                    let mut d = writer_mouse_delta.lock().unwrap_or_else(|e| e.into_inner());
+                                    let vals = *d;
+                                    *d = (0.0, 0.0);
+                                    vals
+                                };
+                                if dx != 0.0 || dy != 0.0 {
+                                    match tokio::time::timeout(
+                                        Duration::from_secs(5),
+                                        enc_tx.send_counted(
+                                            &mut write_half,
+                                            &Message::Input(InputEvent::MouseMoveRel { dx, dy }),
+                                        ),
+                                    ).await {
+                                        Ok(Ok(n)) => { writer_bytes_sent.fetch_add(n as u64, Ordering::Relaxed); }
+                                        _ => { wf_ctrl.notify_one(); break; }
+                                    }
+                                }
+                            }
+                            match tokio::time::timeout(
+                                Duration::from_secs(5),
+                                enc_tx.send_counted(&mut write_half, &msg),
+                            ).await {
+                                Ok(Ok(n)) => { writer_bytes_sent.fetch_add(n as u64, Ordering::Relaxed); }
+                                _ => { wf_ctrl.notify_one(); break; }
+                            }
+                        }
+                        _ = writer_mouse_notify.notified() => {
+                            let (dx, dy) = {
+                                let mut d = writer_mouse_delta.lock().unwrap_or_else(|e| e.into_inner());
+                                let vals = *d;
+                                *d = (0.0, 0.0);
+                                vals
+                            };
+                            if dx != 0.0 || dy != 0.0 {
+                                match tokio::time::timeout(
+                                    Duration::from_secs(5),
+                                    enc_tx.send_counted(
+                                        &mut write_half,
+                                        &Message::Input(InputEvent::MouseMoveRel { dx, dy }),
+                                    ),
+                                ).await {
+                                    Ok(Ok(n)) => { writer_bytes_sent.fetch_add(n as u64, Ordering::Relaxed); }
+                                    _ => { wf_ctrl.notify_one(); break; }
+                                }
+                            }
+                        }
+                    }
+                }
+            }));
+
+            // 2) QUIC Bulk Writer (dedicated stream for Files & large Clipboard PNGs)
+            let bulk_bytes_sent = self.bytes_sent.clone();
+            sibling_handles.push(tauri::async_runtime::spawn(async move {
+                while let Some(msg) = bulk_rx.recv().await {
+                    match tokio::time::timeout(
+                        Duration::from_secs(15),
+                        bulk_enc_tx.send_counted(&mut bulk_send, &msg),
+                    )
+                    .await
+                    {
+                        Ok(Ok(n)) => {
+                            bulk_bytes_sent.fetch_add(n as u64, Ordering::Relaxed);
+                        }
+                        _ => break,
+                    }
+                }
+            }));
+
+            // 3) QUIC Bulk Reader
+            let bulk_reader_engine = self.clone();
+            let bulk_reply_tx = msg_tx.clone();
+            let bulk_bulk_reply_tx = bulk_tx.clone();
+            let bulk_ping_tx = ping_tx.clone();
+            let bulk_pong_ref = last_pong_ms.clone();
+            let bulk_bytes_recv = self.bytes_recv.clone();
+            sibling_handles.push(tauri::async_runtime::spawn(async move {
+                while let Ok((msg, n)) = bulk_enc_rx.recv_counted(&mut bulk_recv).await {
+                    bulk_bytes_recv.fetch_add(n as u64, Ordering::Relaxed);
+                    bulk_pong_ref.store(now_ms(), Ordering::Relaxed);
+                    bulk_reader_engine
+                        .handle_peer_message(
+                            msg,
+                            &bulk_reply_tx,
+                            &bulk_bulk_reply_tx,
+                            &bulk_ping_tx,
+                            session_id,
+                        )
+                        .await;
+                }
+            }));
+
+            // 4) QUIC Per-Frame Media Writer (independent uni-stream per frame -> ZERO HoL blocking!)
+            let video_qconn = qconn.clone();
+            let video_slot = latest_frame.clone();
+            let video_notify = frame_notify.clone();
+            let video_bytes_sent = self.bytes_sent.clone();
+            let video_frames_sent = self.frames_sent.clone();
+            let video_frames_dropped = self.frames_dropped.clone();
+            sibling_handles.push(tauri::async_runtime::spawn(async move {
+                let in_flight = Arc::new(tokio::sync::Semaphore::new(2));
+                loop {
+                    video_notify.notified().await;
+                    let Some(frame) = video_slot.lock().await.take() else {
+                        continue;
+                    };
+                    let Ok(permit) = in_flight.clone().try_acquire_owned() else {
+                        video_frames_dropped.fetch_add(1, Ordering::Relaxed);
+                        continue;
+                    };
+                    let conn_c = video_qconn.clone();
+                    let enc_c = media_enc.clone();
+                    let bs_c = video_bytes_sent.clone();
+                    let fs_c = video_frames_sent.clone();
+                    tauri::async_runtime::spawn(async move {
+                        let _permit = permit;
+                        if let Ok(mut uni) = conn_c.open_uni().await {
+                            let seq = frame.seq;
+                            if let Ok(Ok(n)) = tokio::time::timeout(
+                                Duration::from_secs(3),
+                                enc_c.send_frame(&mut uni, seq, &Message::ScreenFrame(frame)),
+                            )
+                            .await
+                            {
+                                let _ = uni.finish();
+                                bs_c.fetch_add(n as u64, Ordering::Relaxed);
+                                fs_c.fetch_add(1, Ordering::Relaxed);
+                            } else {
+                                let _ = uni.reset(0u32.into());
+                            }
+                        }
+                    });
+                }
+            }));
+
+            // 5) QUIC Per-Frame Media Reader (drops stale out-of-order frames before decryption!)
+            let media_qconn = qconn.clone();
+            let media_engine = self.clone();
+            let media_bytes_recv = self.bytes_recv.clone();
+            let media_pong_ref = last_pong_ms.clone();
+            let latest_rx_seq = Arc::new(AtomicU64::new(0));
+            sibling_handles.push(tauri::async_runtime::spawn(async move {
+                while let Ok(mut uni_recv) = media_qconn.accept_uni().await {
+                    let dec_c = media_dec.clone();
+                    let eng_c = media_engine.clone();
+                    let br_c = media_bytes_recv.clone();
+                    let pr_c = media_pong_ref.clone();
+                    let seq_tracker = latest_rx_seq.clone();
+                    tauri::async_runtime::spawn(async move {
+                        let Ok(seq) = dec_c.read_seq(&mut uni_recv).await else {
+                            return;
+                        };
+                        let prev = seq_tracker.load(Ordering::Relaxed);
+                        if seq <= prev {
+                            let _ = uni_recv.stop(0u32.into());
+                            return;
+                        }
+                        if let Ok((Message::ScreenFrame(frame), n)) =
+                            dec_c.recv_frame_after_seq(&mut uni_recv, seq).await
+                        {
+                            br_c.fetch_add(n as u64, Ordering::Relaxed);
+                            pr_c.store(now_ms(), Ordering::Relaxed);
+                            let mut cur = seq_tracker.load(Ordering::Relaxed);
+                            while seq > cur {
+                                match seq_tracker.compare_exchange_weak(
+                                    cur,
+                                    seq,
+                                    Ordering::SeqCst,
+                                    Ordering::Relaxed,
+                                ) {
+                                    Ok(_) => {
+                                        let meta = RemoteFrameMeta {
+                                            seq: frame.seq,
+                                            display_index: frame.display_index,
+                                            width: frame.width,
+                                            height: frame.height,
+                                            timestamp_ms: frame.timestamp_ms,
+                                            byte_len: frame.data.len(),
+                                        };
+                                        *eng_c.latest_remote_jpeg.write().await = Some(frame.data);
+                                        let _ = eng_c.app.emit("remote-frame-meta", meta);
+                                        break;
+                                    }
+                                    Err(actual) => cur = actual,
+                                }
+                            }
+                        }
+                    });
+                }
+            }));
+        } else {
+            // Hardened TCP fallback writer: Heartbeat > Control/Input > Mouse > Bulk > Video
+            // Every write has a 5s deadline so a dead half-open TCP socket never stalls forever.
+            let writer_mouse_delta = pending_mouse_delta.clone();
+            let writer_mouse_notify = mouse_notify.clone();
+            let writer_frame_slot = latest_frame.clone();
+            let writer_notify = frame_notify.clone();
+            let writer_frames_sent = self.frames_sent.clone();
+            let writer_bytes_sent = self.bytes_sent.clone();
+            let wf_tcp = writer_failed.clone();
+            sibling_handles.push(tauri::async_runtime::spawn(async move {
+                loop {
+                    tokio::select! {
+                        biased;
+                        maybe_ping = ping_rx.recv() => {
+                            let Some(msg) = maybe_ping else { break };
+                            match tokio::time::timeout(
+                                Duration::from_secs(5),
+                                enc_tx.send_counted(&mut write_half, &msg),
+                            ).await {
+                                Ok(Ok(n)) => { writer_bytes_sent.fetch_add(n as u64, Ordering::Relaxed); }
+                                _ => { wf_tcp.notify_one(); break; }
+                            }
+                        }
+                        maybe_msg = msg_rx.recv() => {
+                            let Some(msg) = maybe_msg else { break };
+                            if matches!(
+                                msg,
+                                Message::Input(InputEvent::MouseButton { .. })
+                                    | Message::Input(InputEvent::MouseScroll { .. })
+                                    | Message::LeaveScreen { .. }
+                            ) {
+                                let (dx, dy) = {
+                                    let mut d = writer_mouse_delta.lock().unwrap_or_else(|e| e.into_inner());
+                                    let vals = *d;
+                                    *d = (0.0, 0.0);
+                                    vals
+                                };
+                                if dx != 0.0 || dy != 0.0 {
+                                    match tokio::time::timeout(
+                                        Duration::from_secs(5),
+                                        enc_tx.send_counted(
+                                            &mut write_half,
+                                            &Message::Input(InputEvent::MouseMoveRel { dx, dy }),
+                                        ),
+                                    ).await {
+                                        Ok(Ok(n)) => { writer_bytes_sent.fetch_add(n as u64, Ordering::Relaxed); }
+                                        _ => { wf_tcp.notify_one(); break; }
+                                    }
+                                }
+                            }
+                            match tokio::time::timeout(
+                                Duration::from_secs(5),
+                                enc_tx.send_counted(&mut write_half, &msg),
+                            ).await {
+                                Ok(Ok(n)) => { writer_bytes_sent.fetch_add(n as u64, Ordering::Relaxed); }
+                                _ => { wf_tcp.notify_one(); break; }
+                            }
+                        }
+                        _ = writer_mouse_notify.notified() => {
+                            let (dx, dy) = {
+                                let mut d = writer_mouse_delta.lock().unwrap_or_else(|e| e.into_inner());
+                                let vals = *d;
+                                *d = (0.0, 0.0);
+                                vals
+                            };
+                            if dx != 0.0 || dy != 0.0 {
+                                match tokio::time::timeout(
+                                    Duration::from_secs(5),
+                                    enc_tx.send_counted(
+                                        &mut write_half,
+                                        &Message::Input(InputEvent::MouseMoveRel { dx, dy }),
+                                    ),
+                                ).await {
+                                    Ok(Ok(n)) => { writer_bytes_sent.fetch_add(n as u64, Ordering::Relaxed); }
+                                    _ => { wf_tcp.notify_one(); break; }
+                                }
+                            }
+                        }
+                        maybe_bulk = bulk_rx.recv() => {
+                            let Some(msg) = maybe_bulk else { break };
+                            match tokio::time::timeout(
+                                Duration::from_secs(8),
+                                enc_tx.send_counted(&mut write_half, &msg),
+                            ).await {
+                                Ok(Ok(n)) => { writer_bytes_sent.fetch_add(n as u64, Ordering::Relaxed); }
+                                _ => { wf_tcp.notify_one(); break; }
+                            }
+                        }
+                        _ = writer_notify.notified() => {
+                            let frame_opt = writer_frame_slot.lock().await.take();
+                            if let Some(frame) = frame_opt {
+                                match tokio::time::timeout(
+                                    Duration::from_secs(5),
+                                    enc_tx.send_counted(&mut write_half, &Message::ScreenFrame(frame)),
+                                ).await {
+                                    Ok(Ok(n)) => { writer_bytes_sent.fetch_add(n as u64, Ordering::Relaxed); }
+                                    _ => { wf_tcp.notify_one(); break; }
+                                }
+                                writer_frames_sent.fetch_add(1, Ordering::Relaxed);
+                            }
+                        }
+                    }
+                }
+            }));
+        }
+
+        // If connected over Cloud Relay with a v3+ peer, attempt a transparent STUN-assisted
+        // UDP hole-punch upgrade to direct P2P QUIC in the background!
+        if transport == LinkTransport::Relay && peer_profile.protocol_version >= 3 {
+            self.spawn_relay_p2p_upgrade_offer(session_id, remote_addr.clone(), msg_tx.clone());
+        }
+
+        // Control Reader task (guarded by `session_id` so a replaced session NEVER cleans up a newer session!)
         let reader_engine = self.clone();
         let reader_tx = msg_tx.clone();
+        let reader_bulk_tx = bulk_tx.clone();
         let reader_ping_tx = ping_tx.clone();
         let reader_pong_ref = last_pong_ms.clone();
         let reader_bytes_recv = self.bytes_recv.clone();
+        let wf_reader = writer_failed.clone();
         tauri::async_runtime::spawn(async move {
             let mut dropped_unexpectedly = false;
             let mut replaced_by_newer = false;
@@ -1871,6 +2734,13 @@ impl EngineState {
                 tokio::select! {
                     _ = &mut shutdown_rx => {
                         replaced_by_newer = true;
+                        break;
+                    }
+                    _ = wf_reader.notified() => {
+                        dropped_unexpectedly = true;
+                        reader_engine
+                            .record_log("warn", "Writer stalled/failed (5s deadline) — closing dead link and reconnecting")
+                            .await;
                         break;
                     }
                     _ = &mut watchdog_rx => {
@@ -1886,11 +2756,17 @@ impl EngineState {
                                 reader_bytes_recv.fetch_add(n as u64, Ordering::Relaxed);
                                 reader_pong_ref.store(now_ms(), Ordering::Relaxed);
                                 reader_engine
-                                    .handle_peer_message(msg, &reader_tx, &reader_ping_tx, session_id)
+                                    .handle_peer_message(
+                                        msg,
+                                        &reader_tx,
+                                        &reader_bulk_tx,
+                                        &reader_ping_tx,
+                                        session_id,
+                                    )
                                     .await;
                             }
                             Err(err) => {
-                                info!("Peer stream closed: {}", err);
+                                info!("Peer control stream closed: {}", err);
                                 dropped_unexpectedly = true;
                                 break;
                             }
@@ -1898,8 +2774,20 @@ impl EngineState {
                     }
                 }
             }
-            ping_handle.abort();
-            writer_handle.abort();
+
+            for h in sibling_handles {
+                h.abort();
+            }
+            if let Some(qconn) = quic_conn_for_close {
+                qconn.close(0u32.into(), b"session-ended");
+            }
+            // Clear any P2P punch node owned by this session
+            {
+                let mut p = reader_engine.p2p_punch_node.lock().await;
+                if p.as_ref().is_some_and(|(sid, _)| *sid == session_id) {
+                    *p = None;
+                }
+            }
 
             if !replaced_by_newer {
                 reader_engine.cleanup_after_disconnect(Some(session_id)).await;
@@ -1907,19 +2795,88 @@ impl EngineState {
 
             if dropped_unexpectedly && !reader_engine.intentional_disconnect.load(Ordering::Relaxed) {
                 reader_engine.emit_toast("warning", "connection_lost", None);
-                if let Some(pid) = reader_engine.last_peer_id_for_reconnect.read().await.clone() {
-                    reader_engine.spawn_backoff_reconnect(pid);
-                }
+                // Wake unified ConnectionSupervisor immediately!
+                reader_engine.reconnect_wake.notify_one();
             }
         });
 
         Ok(())
+        })
+    }
+
+    /// Probes our external NAT-mapped UDP address via the Relay server's built-in STUN reflector,
+    /// binds an ephemeral `QuicNode` on that exact NAT-pinned UDP socket, accepts incoming P2P
+    /// QUIC attempts, and sends `Message::PunchOffer` over the active Relay control channel.
+    fn spawn_relay_p2p_upgrade_offer(
+        self: &Arc<Self>,
+        session_id: u64,
+        relay_remote_addr: String,
+        control_tx: mpsc::Sender<Message>,
+    ) {
+        let engine = self.clone();
+        tauri::async_runtime::spawn(async move {
+            // Parse host:port out of "relay://host:port/ROOM"
+            let relay_host = relay_remote_addr
+                .strip_prefix("relay://")
+                .and_then(|rest| rest.split('/').next())
+                .unwrap_or("");
+            if relay_host.is_empty() {
+                return;
+            }
+
+            let Ok((std_sock, ext_addr)) = probe_stun_socket(relay_host).await else {
+                debug!("STUN probe skipped/unavailable for {}", relay_host);
+                return;
+            };
+            let Ok(punch_node) = QuicNode::from_std_socket(std_sock) else {
+                return;
+            };
+            let local_port = punch_node.local_addr().map(|a| a.port()).unwrap_or(0);
+            let local_udp_addrs: Vec<String> = list_local_interfaces()
+                .into_iter()
+                .filter(|_| local_port > 0)
+                .map(|i| format!("{}:{}", i.ip, local_port))
+                .collect();
+
+            *engine.p2p_punch_node.lock().await = Some((session_id, punch_node.clone()));
+            engine
+                .record_log(
+                    "info",
+                    format!("STUN observed external UDP {} — offering P2P QUIC upgrade", ext_addr),
+                )
+                .await;
+
+            // Accept incoming P2P QUIC connection on this NAT-pinned socket for up to 12s
+            let accept_eng = engine.clone();
+            let accept_node = punch_node.clone();
+            tauri::async_runtime::spawn(async move {
+                if let Ok(Some(incoming)) =
+                    tokio::time::timeout(Duration::from_secs(12), accept_node.accept()).await
+                {
+                    if let Ok(identity) = accept_eng.config.read().await.identity_keypair() {
+                        if let Ok(qconn) = accept_node.accept_connection(incoming, &identity).await {
+                            let _ = accept_eng
+                                .attach_connection(EstablishedTransport::Quic(qconn), false, false)
+                                .await;
+                        }
+                    }
+                }
+            });
+
+            let _ = control_tx
+                .send(Message::PunchOffer {
+                    external_udp_addr: Some(ext_addr.to_string()),
+                    local_udp_addrs,
+                })
+                .await;
+        });
     }
 
     async fn handle_peer_message(
         self: &Arc<Self>,
         msg: Message,
         reply_tx: &mpsc::Sender<Message>,
+        bulk_reply_tx: &mpsc::Sender<Message>,
         ping_reply_tx: &mpsc::Sender<Message>,
         session_id: u64,
     ) {
@@ -1929,8 +2886,22 @@ impl EngineState {
             }
             Message::Pong { sent_at_ms, .. } => {
                 let rtt = now_ms().saturating_sub(sent_at_ms) as u32;
+                let prev_rtt = self.last_rtt_sample_ms.swap(rtt as u64, Ordering::Relaxed);
+                let jitter_ms = if prev_rtt == 0 {
+                    0
+                } else {
+                    let diff = (rtt as i64 - prev_rtt as i64).unsigned_abs();
+                    // RFC 3550 EWMA: J = J + (|D| - J) / 16 (stored scaled by 16)
+                    let prev_j16 = self.ewma_jitter_x16.load(Ordering::Relaxed);
+                    let next_j16 = prev_j16.saturating_sub(prev_j16 / 16).saturating_add(diff);
+                    self.ewma_jitter_x16.store(next_j16, Ordering::Relaxed);
+                    (next_j16 / 16) as u32
+                };
+                let quality = LinkQuality::from_metrics(rtt, jitter_ms);
                 let mut snap = self.session_snapshot.write().await;
                 snap.rtt_ms = Some(rtt);
+                snap.jitter_ms = Some(jitter_ms);
+                snap.link_quality = Some(quality);
                 self.emit_session(&snap);
             }
             Message::EnterScreen {
@@ -2189,14 +3160,15 @@ impl EngineState {
                 let _ = self.app.emit("remote-frame-meta", meta);
             }
             Message::FileOffer(offer) => {
-                self.handle_file_offer(offer, reply_tx).await;
+                self.handle_file_offer(offer, bulk_reply_tx).await;
             }
             Message::FileAccept {
                 transfer_id,
                 accepted,
             } => {
                 if accepted {
-                    self.spawn_file_upload(transfer_id, reply_tx.clone()).await;
+                    self.spawn_file_upload(transfer_id, bulk_reply_tx.clone())
+                        .await;
                 } else {
                     self.update_transfer_status(
                         &transfer_id,
@@ -2217,8 +3189,89 @@ impl EngineState {
             } => {
                 self.handle_file_complete(transfer_id, ok, error).await;
             }
+            Message::PunchOffer {
+                external_udp_addr,
+                local_udp_addrs,
+            } => {
+                // Only attempt direct P2P QUIC upgrade when currently riding on Cloud Relay
+                let on_relay = self
+                    .session_snapshot
+                    .read()
+                    .await
+                    .transport
+                    == Some(LinkTransport::Relay);
+                if on_relay {
+                    let eng = self.clone();
+                    tauri::async_runtime::spawn(async move {
+                        // Wait briefly for our own STUN probe to pin our NAT UDP socket so both
+                        // peers punch from their STUN-observed ports!
+                        let mut punch_node = None;
+                        for _ in 0..8 {
+                            {
+                                let guard = eng.p2p_punch_node.lock().await;
+                                if let Some((_, n)) = guard.as_ref().filter(|(sid, _)| *sid == session_id) {
+                                    punch_node = Some(n.clone());
+                                    break;
+                                }
+                            }
+                            tokio::time::sleep(Duration::from_millis(150)).await;
+                        }
+                        let node = match punch_node {
+                            Some(n) => Some(n),
+                            None => eng.current_quic_node().await,
+                        };
+                        let Some(node) = node else { return };
+                        let Ok(identity) = eng.config.read().await.identity_keypair() else {
+                            return;
+                        };
+
+                        let mut targets: Vec<String> = Vec::new();
+                        if let Some(ext) = external_udp_addr {
+                            targets.push(ext);
+                        }
+                        for l in local_udp_addrs {
+                            if !targets.contains(&l) {
+                                targets.push(l);
+                            }
+                        }
+
+                        // Up to 3 staggered punch bursts (400ms apart) for simultaneous NAT traversal
+                        for attempt in 0..3 {
+                            if attempt > 0 {
+                                tokio::time::sleep(Duration::from_millis(400)).await;
+                            }
+                            if eng.session_snapshot.read().await.transport
+                                != Some(LinkTransport::Relay)
+                            {
+                                return; // already upgraded!
+                            }
+                            for addr in &targets {
+                                if let Ok(qconn) = node
+                                    .connect_str(
+                                        addr,
+                                        LinkTransport::Wifi,
+                                        &identity,
+                                        Duration::from_millis(1200),
+                                    )
+                                    .await
+                                {
+                                    let _ = eng
+                                        .attach_connection(
+                                            EstablishedTransport::Quic(qconn),
+                                            true,
+                                            false,
+                                        )
+                                        .await;
+                                    return;
+                                }
+                            }
+                        }
+                    });
+                }
+            }
             Message::Disconnect { .. } => {
                 self.intentional_disconnect.store(true, Ordering::Relaxed);
+                *self.desired_remote_video.write().await = None;
                 self.cleanup_after_disconnect(Some(session_id)).await;
             }
             _ => {}
@@ -2335,6 +3388,16 @@ impl EngineState {
             app_cfg.remote_video = cfg.clone();
             let _ = app_cfg.save();
         }
+        if let Some(pid) = self
+            .session_snapshot
+            .read()
+            .await
+            .peer
+            .as_ref()
+            .map(|p| p.device_id.clone())
+        {
+            *self.desired_remote_video.write().await = Some((pid, cfg.clone()));
+        }
         self.send_to_peer(Message::StartRemoteDesktop(cfg)).await;
         let mut snap = self.session_snapshot.write().await;
         snap.remote_desktop_active = true;
@@ -2348,11 +3411,18 @@ impl EngineState {
             app_cfg.remote_video = cfg.clone();
             let _ = app_cfg.save();
         }
+        {
+            let mut desired = self.desired_remote_video.write().await;
+            if let Some((_, ref mut saved_cfg)) = *desired {
+                *saved_cfg = cfg.clone();
+            }
+        }
         self.send_to_peer(Message::UpdateVideoConfig(cfg)).await;
         Ok(())
     }
 
     pub async fn stop_remote_desktop(&self) -> Result<()> {
+        *self.desired_remote_video.write().await = None;
         self.send_to_peer(Message::StopRemoteDesktop).await;
         let mut snap = self.session_snapshot.write().await;
         snap.remote_desktop_active = false;
@@ -2515,8 +3585,16 @@ impl EngineState {
                 }
             };
 
+            let chunk_size = if engine.session_snapshot.read().await.transport_protocol
+                == Some(TransportProtocol::Quic)
+            {
+                256 * 1024
+            } else {
+                // Finer 64 KiB interleaving on TCP fallback so Ping & Input never stall behind a file chunk
+                64 * 1024
+            };
             let mut offset = 0u64;
-            let mut buf = vec![0u8; 256 * 1024];
+            let mut buf = vec![0u8; chunk_size];
             loop {
                 match file.read(&mut buf).await {
                     Ok(0) => break,
@@ -2666,12 +3744,15 @@ impl EngineState {
     }
 
     pub async fn send_to_peer(&self, msg: Message) {
+        let is_bulk = msg.is_bulk();
         let tx = {
-            self.active_session
-                .lock()
-                .await
-                .as_ref()
-                .map(|s| s.tx.clone())
+            self.active_session.lock().await.as_ref().map(|s| {
+                if is_bulk {
+                    s.bulk_tx.clone()
+                } else {
+                    s.tx.clone()
+                }
+            })
         };
         if let Some(sender) = tx {
             let _ = sender.send(msg).await;
@@ -2680,6 +3761,7 @@ impl EngineState {
 
     pub async fn disconnect(&self) {
         self.intentional_disconnect.store(true, Ordering::Relaxed);
+        *self.desired_remote_video.write().await = None;
         self.flush_outgoing_inputs().await;
         self.send_to_peer(Message::Disconnect {
             reason: "User disconnected".into(),
@@ -2687,6 +3769,7 @@ impl EngineState {
         .await;
         self.teardown_current_session().await;
         self.cleanup_after_disconnect(None).await;
+        self.reconnect_wake.notify_one();
     }
 
     async fn cleanup_after_disconnect(&self, expected_session_id: Option<u64>) {
@@ -2859,6 +3942,10 @@ impl EngineState {
         }
 
         let _ = self.app.emit("config-updated", &new_cfg);
+        self.sync_discovery_probe_targets().await;
+        if old_cfg.auto_reconnect != new_cfg.auto_reconnect && new_cfg.auto_reconnect {
+            self.reconnect_wake.notify_one();
+        }
         if old_cfg.language != new_cfg.language
             || old_cfg.show_tray_traffic != new_cfg.show_tray_traffic
             || old_cfg.show_tray_icon != new_cfg.show_tray_icon
@@ -2885,17 +3972,22 @@ impl EngineState {
             os: OsType::current(),
             uptime_secs: self.started_at.elapsed().as_secs(),
             tcp_listener_ok: self.tcp_listener_ok.load(Ordering::Relaxed),
+            quic_listener_ok: self.quic_listener_ok.load(Ordering::Relaxed),
             control_port: cfg.control_port,
             discovery_port: cfg.discovery_port,
             connected: snap.connected,
             transport_label: snap.transport_label,
+            transport_protocol: snap.transport_protocol,
             rtt_ms: snap.rtt_ms,
+            jitter_ms: snap.jitter_ms,
+            link_quality: snap.link_quality,
             input_events_sent: self.input_events_sent.load(Ordering::Relaxed),
             input_events_received: self.input_events_received.load(Ordering::Relaxed),
             frames_sent: self.frames_sent.load(Ordering::Relaxed),
             frames_dropped: self.frames_dropped.load(Ordering::Relaxed),
             reconnect_count: self.reconnect_count.load(Ordering::Relaxed),
             wired_upgrade_count: self.wired_upgrade_count.load(Ordering::Relaxed),
+            p2p_upgrade_count: self.p2p_upgrade_count.load(Ordering::Relaxed),
             permissions: check_permissions(),
             interfaces: list_local_interfaces(),
             recent_logs: self.diagnostic_logs.read().await.iter().cloned().collect(),

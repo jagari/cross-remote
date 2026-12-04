@@ -109,14 +109,19 @@ const FALLBACK_STATUS: LocalStatus = {
     peer: null,
     remote_addr: null,
     transport: null,
+    transport_protocol: null,
     transport_label: "Disconnected",
     is_wired: false,
     rtt_ms: null,
+    jitter_ms: null,
+    link_quality: null,
     sas_pin: null,
     controlling_peer: false,
     peer_controlling_us: false,
     remote_desktop_active: false,
     relay_hosting: false,
+    reconnecting: false,
+    reconnect_attempt: 0,
   },
   discovered_peers: [],
   clipboard_history: [],
@@ -137,7 +142,7 @@ export function App() {
   const [inboundPairing, setInboundPairing] = useState<PairingPrompt | null>(null);
   const [outboundPin, setOutboundPin] = useState<OutboundPinEvent | null>(null);
 
-  const [appVersion, setAppVersion] = useState("0.6.1");
+  const [appVersion, setAppVersion] = useState("0.8.0");
   const [updateInfo, setUpdateInfo] = useState<UpdateInfo | null>(null);
   const [updateBannerDismissed, setUpdateBannerDismissed] = useState(false);
   const [updateProgress, setUpdateProgress] = useState<UpdateProgress | null>(null);
@@ -190,6 +195,8 @@ export function App() {
       switch (notice.code) {
         case "wired_upgraded":
           return tr.wired_upgraded(notice.detail);
+        case "p2p_upgraded":
+          return tr.p2p_upgraded(notice.detail);
         case "reconnected":
           return tr.reconnected(notice.detail);
         case "connection_lost":

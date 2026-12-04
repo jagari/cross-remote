@@ -8,6 +8,10 @@ export type LinkTransport =
   | "relay"
   | "unknown";
 
+export type TransportProtocol = "quic" | "tcp";
+
+export type LinkQuality = "excellent" | "good" | "fair" | "poor";
+
 export type EdgeDirection = "left" | "right" | "top" | "bottom";
 
 export type MouseButton = "left" | "right" | "middle" | "back" | "forward";
@@ -210,14 +214,19 @@ export interface SessionSnapshot {
   peer: DeviceProfile | null;
   remote_addr: string | null;
   transport: LinkTransport | null;
+  transport_protocol?: TransportProtocol | null;
   transport_label: string;
   is_wired: boolean;
   rtt_ms: number | null;
+  jitter_ms?: number | null;
+  link_quality?: LinkQuality | null;
   sas_pin: string | null;
   controlling_peer: boolean;
   peer_controlling_us: boolean;
   remote_desktop_active: boolean;
   relay_hosting: boolean;
+  reconnecting?: boolean;
+  reconnect_attempt?: number;
 }
 
 export interface PairingPrompt {
@@ -291,17 +300,22 @@ export interface DiagnosticsReport {
   os: OsType;
   uptime_secs: number;
   tcp_listener_ok: boolean;
+  quic_listener_ok?: boolean;
   control_port: number;
   discovery_port: number;
   connected: boolean;
   transport_label: string;
+  transport_protocol?: TransportProtocol | null;
   rtt_ms: number | null;
+  jitter_ms?: number | null;
+  link_quality?: LinkQuality | null;
   input_events_sent: number;
   input_events_received: number;
   frames_sent: number;
   frames_dropped: number;
   reconnect_count: number;
   wired_upgrade_count: number;
+  p2p_upgrade_count?: number;
   permissions: PermissionStatus;
   interfaces: LocalInterfaceInfo[];
   recent_logs: DiagnosticLogEntry[];
