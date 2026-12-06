@@ -168,6 +168,17 @@ export interface Translations {
     behaviorTitle: string;
     smartKeymapTitle: string;
     smartKeymapDesc: string;
+    imeToggleTitle: string;
+    imeToggleDesc: string;
+    imeModeAuto: string;
+    imeModeCapsLock: string;
+    imeModeRightCmd: string;
+    imeModeLeftCmd: string;
+    imeModeBothCmd: string;
+    imeModeOff: string;
+    cursorSpeedTitle: string;
+    cursorSpeedDesc: string;
+    cursorSpeedDefault: (val: string) => string;
     preferWiredTitle: string;
     preferWiredDesc: string;
     clipboardSyncTitle: string;
@@ -450,6 +461,18 @@ export const DICT: Record<ResolvedLang, Translations> = {
       smartKeymapTitle: "스마트 Mac ⌘ Command ↔ Windows Ctrl 자동 변환",
       smartKeymapDesc:
         "Mac ⌘C / ⌘V / ⌘Z 입력 시 Windows Ctrl+C / Ctrl+V / Ctrl+Z로 자동 변환",
+      imeToggleTitle: "한영 전환 키 (macOS → Windows)",
+      imeToggleDesc:
+        "Mac에서 누른 한영 전환 키를 Windows 한/영(VK_HANGUL)으로 전달 (길게 누르면 Caps Lock 유지)",
+      imeModeAuto: "자동 (Caps Lock · 오른쪽 ⌘ · Karabiner F13~F20)",
+      imeModeCapsLock: "Caps Lock (짧게 누름)",
+      imeModeRightCmd: "오른쪽 Command 단독 탭",
+      imeModeLeftCmd: "왼쪽 Command 단독 탭",
+      imeModeBothCmd: "양쪽 Command + Caps Lock",
+      imeModeOff: "사용 안 함",
+      cursorSpeedTitle: "원격 커서 이동 속도",
+      cursorSpeedDesc: "상대 PC 제어 시 마우스·트랙패드 이동 감도 조절 (기본 0.70×)",
+      cursorSpeedDefault: (val) => `기본값 (${val}×)`,
       preferWiredTitle: "유선 연결 우선 (USB-C / Thunderbolt / 이더넷)",
       preferWiredDesc: "유선 케이블 연결 시 Wi-Fi보다 유선 경로 우선 사용",
       clipboardSyncTitle: "유니버설 클립보드 자동 동기화",
@@ -743,6 +766,18 @@ export const DICT: Record<ResolvedLang, Translations> = {
       smartKeymapTitle: "Smart macOS ⌘ Command ↔ Windows Ctrl Swap",
       smartKeymapDesc:
         "Automatically map ⌘C / ⌘V / ⌘Z on Mac to Ctrl+C / Ctrl+V / Ctrl+Z on Windows (and vice versa).",
+      imeToggleTitle: "Korean/English IME Toggle Key (macOS → Windows)",
+      imeToggleDesc:
+        "Translate Mac Han/Eng keys into Windows VK_HANGUL (hold Caps Lock ≥0.45s for normal Caps Lock).",
+      imeModeAuto: "Auto (Caps Lock · Right ⌘ · Karabiner F13–F20)",
+      imeModeCapsLock: "Caps Lock (Short Tap)",
+      imeModeRightCmd: "Right Command Tap",
+      imeModeLeftCmd: "Left Command Tap",
+      imeModeBothCmd: "Both Command + Caps Lock",
+      imeModeOff: "Disabled",
+      cursorSpeedTitle: "Remote Cursor Speed",
+      cursorSpeedDesc: "Pointer speed multiplier when controlling the remote computer (default 0.70×).",
+      cursorSpeedDefault: (val) => `Default (${val}×)`,
       preferWiredTitle: "Prioritize Wired Connections (USB-C / Thunderbolt / Ethernet)",
       preferWiredDesc: "Automatically choose direct wired routes over Wi-Fi whenever a cable is plugged in.",
       clipboardSyncTitle: "Universal Clipboard Synchronization",

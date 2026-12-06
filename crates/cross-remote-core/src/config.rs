@@ -23,6 +23,10 @@ pub struct TrustedPeer {
     pub last_known_ips: Vec<String>,
 }
 
+fn default_cursor_sensitivity() -> f32 {
+    0.70
+}
+
 fn default_language() -> String {
     "auto".to_string()
 }
@@ -258,6 +262,8 @@ pub struct AppConfig {
     #[serde(default)]
     pub onboarding_completed: bool,
     pub clipboard_sync_enabled: bool,
+    #[serde(default = "default_cursor_sensitivity")]
+    pub cursor_sensitivity: f32,
     pub download_dir: String,
     pub smart_keymap: SmartKeyMapConfig,
     pub edge_switch: EdgeSwitchConfig,
@@ -316,6 +322,7 @@ impl AppConfig {
             global_shortcuts_enabled: true,
             onboarding_completed: false,
             clipboard_sync_enabled: true,
+            cursor_sensitivity: default_cursor_sensitivity(),
             download_dir,
             smart_keymap: SmartKeyMapConfig::default(),
             edge_switch: EdgeSwitchConfig::default(),

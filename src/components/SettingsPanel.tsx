@@ -334,6 +334,67 @@ export const SettingsPanel: React.FC<SettingsPanelProps> = ({
           }
         />
 
+        <div className="flex flex-wrap items-center justify-between gap-3 py-1">
+          <div className="min-w-0 flex-1">
+            <div className="text-xs font-medium text-slate-900">{t.settings.imeToggleTitle}</div>
+            <div className="text-[11px] text-slate-500 mt-0.5">{t.settings.imeToggleDesc}</div>
+          </div>
+          <select
+            value={config.smart_keymap.ime_toggle_mode ?? "auto"}
+            onChange={(e) =>
+              onUpdateConfig({
+                ...config,
+                smart_keymap: {
+                  ...config.smart_keymap,
+                  ime_toggle_mode: e.target.value as NonNullable<
+                    AppConfig["smart_keymap"]["ime_toggle_mode"]
+                  >,
+                },
+              })
+            }
+            className="px-3 py-1.5 rounded-lg border border-slate-300 bg-slate-50 text-xs font-medium text-slate-800 focus:outline-none focus:border-blue-500 cursor-pointer max-w-[280px]"
+          >
+            <option value="auto">{t.settings.imeModeAuto}</option>
+            <option value="caps_lock">{t.settings.imeModeCapsLock}</option>
+            <option value="right_cmd">{t.settings.imeModeRightCmd}</option>
+            <option value="left_cmd">{t.settings.imeModeLeftCmd}</option>
+            <option value="both_cmd">{t.settings.imeModeBothCmd}</option>
+            <option value="off">{t.settings.imeModeOff}</option>
+          </select>
+        </div>
+
+        <div className="space-y-2 py-1">
+          <div className="flex items-center justify-between gap-3">
+            <div className="min-w-0">
+              <div className="text-xs font-medium text-slate-900">
+                {t.settings.cursorSpeedTitle}
+              </div>
+              <div className="text-[11px] text-slate-500 mt-0.5">
+                {t.settings.cursorSpeedDesc}
+              </div>
+            </div>
+            <span className="font-mono-code text-xs font-semibold text-blue-600 shrink-0">
+              {Math.abs((config.cursor_sensitivity ?? 0.7) - 0.7) < 0.005
+                ? t.settings.cursorSpeedDefault("0.70")
+                : `${(config.cursor_sensitivity ?? 0.7).toFixed(2)}×`}
+            </span>
+          </div>
+          <input
+            type="range"
+            min={0.25}
+            max={2.0}
+            step={0.05}
+            value={config.cursor_sensitivity ?? 0.7}
+            onChange={(e) =>
+              onUpdateConfig({
+                ...config,
+                cursor_sensitivity: Number(e.target.value),
+              })
+            }
+            className="w-full accent-blue-600 cursor-pointer"
+          />
+        </div>
+
         <ToggleRow
           title={t.settings.preferWiredTitle}
           description={t.settings.preferWiredDesc}

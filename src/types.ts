@@ -69,8 +69,17 @@ export interface PermissionStatus {
   notes: string;
 }
 
+export type ImeToggleMode =
+  | "auto"
+  | "caps_lock"
+  | "right_cmd"
+  | "left_cmd"
+  | "both_cmd"
+  | "off";
+
 export interface SmartKeyMapConfig {
   swap_cmd_ctrl_across_os: boolean;
+  ime_toggle_mode?: ImeToggleMode;
 }
 
 export interface EdgeSwitchConfig {
@@ -199,6 +208,7 @@ export interface AppConfig {
   global_shortcuts_enabled: boolean;
   onboarding_completed: boolean;
   clipboard_sync_enabled: boolean;
+  cursor_sensitivity?: number;
   download_dir: string;
   smart_keymap: SmartKeyMapConfig;
   edge_switch: EdgeSwitchConfig;

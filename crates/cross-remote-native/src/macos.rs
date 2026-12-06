@@ -1,5 +1,5 @@
 use anyhow::{bail, Context, Result};
-use cross_remote_core::keymap::{logical_to_macos_keycode, macos_keycode_to_logical};
+use cross_remote_core::keymap::{logical_to_macos_keycode, macos_keycode_to_logical, RAW_KEY_HANGUL};
 use cross_remote_core::protocol::{DisplayInfo, InputEvent, LogicalKey, MouseButton, OsType};
 use std::ffi::{c_char, c_void, CString};
 use std::process::Command;
@@ -148,6 +148,7 @@ extern "C" {
         user_info: *mut c_void,
     ) -> CFMachPortRef;
     fn CGEventTapEnable(tap: CFMachPortRef, enable: bool);
+    fn CGEventSourceKeyState(state_id: i32, key: u16) -> bool;
 
     fn CGImageGetWidth(image: CGImageRef) -> usize;
     fn CGImageGetHeight(image: CGImageRef) -> usize;
@@ -159,7 +160,13 @@ extern "C" {
 #[link(name = "CoreFoundation", kind = "framework")]
 extern "C" {
     static kCFRunLoopCommonModes: CFStringRef;
+    static kCFBooleanTrue: *const c_void;
     fn CFRelease(cf: *const c_void);
+    fn CFStringCreateWithCString(
+        alloc: *const c_void,
+        c_str: *const c_char,
+        encoding: u32,
+    ) -> CFStringRef;
     fn CFDataGetBytePtr(the_data: CFDataRef) -> *const u8;
     fn CFDataGetLength(the_data: CFDataRef) -> isize;
     fn CFMachPortCreateRunLoopSource(
@@ -171,6 +178,8 @@ extern "C" {
     fn CFRunLoopAddSource(rl: CFRunLoopRef, source: CFRunLoopSourceRef, mode: CFStringRef);
     fn CFRunLoopRun();
 }
+
+const K_CF_STRING_ENCODING_UTF8: u32 = 0x08000100;
 
 #[link(name = "ApplicationServices", kind = "framework")]
 extern "C" {
@@ -196,6 +205,10 @@ static INJECTED_CURSOR_Y_MILLI: AtomicI64 = AtomicI64::new(0);
 static INJECTED_CURSOR_LAST_MS: AtomicU64 = AtomicU64::new(0);
 static ESC_TAP_COUNT: AtomicU32 = AtomicU32::new(0);
 static ESC_LAST_MS: AtomicU64 = AtomicU64::new(0);
+static CAPS_PHYS_DOWN: AtomicBool = AtomicBool::new(false);
+static CAPS_SYNTH_LAST_MS: AtomicU64 = AtomicU64::new(0);
+
+const K_CG_EVENT_SOURCE_STATE_HID_SYSTEM_STATE: i32 = 1;
 
 pub fn list_displays() -> Vec<DisplayInfo> {
     let mut ids = [0u32; 16];
@@ -297,7 +310,59 @@ pub fn warp_cursor(x: f64, y: f64) -> Result<()> {
     Ok(())
 }
 
+/// Allows `CGDisplayHideCursor` to take effect even when Cross Remote is in the background
+/// or on another macOS Space / fullscreen Desktop (standard CoreGraphics connection property
+/// used by Synergy/Deskflow/Barrier/Parsec/Moonlight).
+fn enable_background_cursor_control() {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| unsafe {
+        type FnGetConn = unsafe extern "C" fn() -> u32;
+        type FnSetConnProp = unsafe extern "C" fn(u32, u32, CFStringRef, *const c_void) -> CGError;
+
+        let Ok(s_prop) = CString::new("CGSSetConnectionProperty") else {
+            return;
+        };
+        let p_prop = dlsym(RTLD_DEFAULT, s_prop.as_ptr());
+        if p_prop.is_null() {
+            return;
+        }
+
+        let p_conn = CString::new("CGSMainConnectionID")
+            .ok()
+            .map(|s| dlsym(RTLD_DEFAULT, s.as_ptr()))
+            .filter(|p| !p.is_null())
+            .or_else(|| {
+                CString::new("_CGSDefaultConnection")
+                    .ok()
+                    .map(|s| dlsym(RTLD_DEFAULT, s.as_ptr()))
+                    .filter(|p| !p.is_null())
+            });
+        let Some(p_conn) = p_conn else {
+            return;
+        };
+
+        let get_conn: FnGetConn = std::mem::transmute(p_conn);
+        let set_prop: FnSetConnProp = std::mem::transmute(p_prop);
+        let cid = get_conn();
+        if cid == 0 {
+            return;
+        }
+
+        let Ok(key_c) = CString::new("SetsCursorInBackground") else {
+            return;
+        };
+        let key_cf =
+            CFStringCreateWithCString(ptr::null(), key_c.as_ptr(), K_CF_STRING_ENCODING_UTF8);
+        if !key_cf.is_null() {
+            let err = set_prop(cid, cid, key_cf, kCFBooleanTrue);
+            CFRelease(key_cf);
+            debug!("CGSSetConnectionProperty(SetsCursorInBackground) -> {}", err);
+        }
+    });
+}
+
 pub fn enter_cursor_grab() {
+    enable_background_cursor_control();
     GRAB_STARTED_MS.store(cross_remote_core::discovery::now_ms(), Ordering::SeqCst);
     unsafe {
         let main = CGMainDisplayID();
@@ -307,10 +372,11 @@ pub fn enter_cursor_grab() {
         GRAB_ANCHOR_X.store(cx.round() as i64, Ordering::SeqCst);
         GRAB_ANCHOR_Y.store(cy.round() as i64, Ordering::SeqCst);
         let _ = CGSetLocalEventsSuppressionInterval(0.0);
-        // Keep physical mouse associated (1) so the cursor can NEVER freeze if the app exits;
-        // warp to display center and suppress movement in the event tap instead.
-        CGAssociateMouseAndMouseCursorPosition(1);
+        // Warp once to center, then dissociate physical mouse from macOS cursor sprite (0).
+        // WindowServer automatically restores association if the process exits, while
+        // freezing local cursor movement 100% across ALL Spaces, fullscreen apps, and background windows!
         CGWarpMouseCursorPosition(CGPoint { x: cx, y: cy });
+        CGAssociateMouseAndMouseCursorPosition(0);
         if !CURSOR_HIDDEN.swap(true, Ordering::SeqCst) {
             CGDisplayHideCursor(main);
         }
@@ -585,6 +651,29 @@ pub fn inject_input(event: InputEvent, displays: &[DisplayInfo]) -> Result<()> {
             }
         }
         InputEvent::Key { key, pressed } => {
+            // Windows -> macOS Han/Eng key (VK_HANGUL = 0x15): trigger macOS input source switch
+            // via Ctrl+Space (standard macOS shortcut) on key-down without sending invalid macOS keycode 0x15 ('4')!
+            if key == LogicalKey::Raw(RAW_KEY_HANGUL) {
+                if pressed {
+                    unsafe {
+                        let ev_down = CGEventCreateKeyboardEvent(ptr::null_mut(), 0x31 /* Space */, true);
+                        let ev_up = CGEventCreateKeyboardEvent(ptr::null_mut(), 0x31 /* Space */, false);
+                        if !ev_down.is_null() {
+                            CGEventSetIntegerValueField(ev_down, K_CG_EVENT_SOURCE_USER_DATA, INJECTED_USER_DATA_TAG);
+                            CGEventSetFlags(ev_down, K_CG_EVENT_FLAG_MASK_CONTROL);
+                            CGEventPost(K_CG_HID_EVENT_TAP, ev_down);
+                            CFRelease(ev_down as *const c_void);
+                        }
+                        if !ev_up.is_null() {
+                            CGEventSetIntegerValueField(ev_up, K_CG_EVENT_SOURCE_USER_DATA, INJECTED_USER_DATA_TAG);
+                            CGEventSetFlags(ev_up, K_CG_EVENT_FLAG_MASK_CONTROL);
+                            CGEventPost(K_CG_HID_EVENT_TAP, ev_up);
+                            CFRelease(ev_up as *const c_void);
+                        }
+                    }
+                }
+                return Ok(());
+            }
             update_injected_modifier_mask(key, pressed);
             if let Some(vk) = logical_to_macos_keycode(key) {
                 unsafe {
@@ -725,7 +814,10 @@ extern "C" fn event_tap_callback(
     let is_grabbed = ctx.grabbed.load(Ordering::Relaxed);
 
     if !is_grabbed {
-        if matches!(
+        if event_type == K_CG_EVENT_FLAGS_CHANGED {
+            let flags = unsafe { CGEventGetFlags(event) };
+            ctx.last_flags.store(flags, Ordering::Relaxed);
+        } else if matches!(
             event_type,
             K_CG_EVENT_MOUSE_MOVED | K_CG_EVENT_LEFT_MOUSE_DRAGGED | K_CG_EVENT_RIGHT_MOUSE_DRAGGED
         ) {
@@ -759,8 +851,11 @@ extern "C" fn event_tap_callback(
                     dy: dy.clamp(-300.0, 300.0),
                 });
             }
-            if (pt.x - ax).abs() > 2.0 || (pt.y - ay).abs() > 2.0 {
+            // Self-heal if macOS Space switching / Mission Control silently re-associated
+            // the cursor while grabbed: immediately re-freeze and snap back to anchor.
+            if (pt.x - ax).abs() > 1.5 || (pt.y - ay).abs() > 1.5 {
                 unsafe {
+                    CGAssociateMouseAndMouseCursorPosition(0);
                     CGWarpMouseCursorPosition(CGPoint { x: ax, y: ay });
                 }
             }
@@ -839,12 +934,48 @@ extern "C" fn event_tap_callback(
             let prev = ctx.last_flags.swap(flags, Ordering::Relaxed);
             let code = unsafe { CGEventGetIntegerValueField(event, K_CG_KEYBOARD_EVENT_KEYCODE) } as u16;
             let key = macos_keycode_to_logical(code);
+
+            // macOS Korean/ABC Caps Lock short-press often does NOT toggle ALPHA_SHIFT at all!
+            // Read true physical key state via CGEventSourceKeyState so short-taps and synthetic
+            // remaps (hidutil / Karabiner -> CapsLock) are ALWAYS captured cleanly.
+            if key == LogicalKey::CapsLock {
+                let phys_down =
+                    unsafe { CGEventSourceKeyState(K_CG_EVENT_SOURCE_STATE_HID_SYSTEM_STATE, 0x39) };
+                if phys_down {
+                    if !CAPS_PHYS_DOWN.swap(true, Ordering::Relaxed) {
+                        let _ = ctx.tx.try_send(CapturedLocalInput::Key {
+                            key: LogicalKey::CapsLock,
+                            pressed: true,
+                        });
+                    }
+                } else if CAPS_PHYS_DOWN.swap(false, Ordering::Relaxed) {
+                    let _ = ctx.tx.try_send(CapturedLocalInput::Key {
+                        key: LogicalKey::CapsLock,
+                        pressed: false,
+                    });
+                } else {
+                    let now = cross_remote_core::discovery::now_ms();
+                    let last = CAPS_SYNTH_LAST_MS.load(Ordering::Relaxed);
+                    if now.saturating_sub(last) > 180 {
+                        CAPS_SYNTH_LAST_MS.store(now, Ordering::Relaxed);
+                        let _ = ctx.tx.try_send(CapturedLocalInput::Key {
+                            key: LogicalKey::CapsLock,
+                            pressed: true,
+                        });
+                        let _ = ctx.tx.try_send(CapturedLocalInput::Key {
+                            key: LogicalKey::CapsLock,
+                            pressed: false,
+                        });
+                    }
+                }
+                return ptr::null_mut();
+            }
+
             let bit = match key {
                 LogicalKey::ShiftLeft | LogicalKey::ShiftRight => K_CG_EVENT_FLAG_MASK_SHIFT,
                 LogicalKey::ControlLeft | LogicalKey::ControlRight => K_CG_EVENT_FLAG_MASK_CONTROL,
                 LogicalKey::AltLeft | LogicalKey::AltRight => K_CG_EVENT_FLAG_MASK_ALTERNATE,
                 LogicalKey::MetaLeft | LogicalKey::MetaRight => K_CG_EVENT_FLAG_MASK_COMMAND,
-                LogicalKey::CapsLock => K_CG_EVENT_FLAG_MASK_ALPHA_SHIFT,
                 _ => 0,
             };
             if bit != 0 && ((flags ^ prev) & bit) != 0 {

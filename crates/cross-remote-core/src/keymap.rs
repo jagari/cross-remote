@@ -2,28 +2,117 @@ use serde::{Deserialize, Serialize};
 
 use crate::protocol::{LogicalKey, OsType};
 
+/// Wire-compatible raw keycode for Korean/English IME toggle (`VK_HANGUL = 0x15` on Windows).
+/// Using `LogicalKey::Raw(RAW_KEY_HANGUL)` works seamlessly with existing v0.7/v0.8 peers
+/// without breaking bincode `LogicalKey` enum discriminants.
+pub const RAW_KEY_HANGUL: u32 = 0x15;
+
+/// High-bit tag for macOS-only extended/IME virtual keycodes (`F13`..`F20`, `JIS Kana/Eisu`)
+/// so they NEVER collide with Windows ASCII VK codes (e.g. macOS `kVK_F18 = 0x4F` vs Win `'O' = 0x4F`!).
+pub const MACOS_EXT_KEY_TAG: u32 = 0x0001_0000;
+
+/// Controls how macOS Han/Eng (한영 전환) keys are translated when controlling a Windows PC.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ImeToggleMode {
+    /// Automatically translates Caps Lock short-tap, Right Command standalone tap,
+    /// and Karabiner/hidutil IME keys (F13–F20, JIS Kana/Eisu) into Windows `VK_HANGUL`.
+    Auto,
+    /// Only Caps Lock short-tap (+ Karabiner F13–F20/Kana) triggers Windows `VK_HANGUL`.
+    CapsLock,
+    /// Only Right Command standalone tap (+ Karabiner F13–F20/Kana) triggers Windows `VK_HANGUL`.
+    RightCmd,
+    /// Only Left Command standalone tap (+ Karabiner F13–F20/Kana) triggers Windows `VK_HANGUL`.
+    LeftCmd,
+    /// Either Left or Right Command standalone tap (+ Caps Lock & Karabiner keys) triggers Windows `VK_HANGUL`.
+    BothCmd,
+    /// Disable automatic macOS → Windows Han/Eng key translation.
+    Off,
+}
+
+impl Default for ImeToggleMode {
+    fn default() -> Self {
+        ImeToggleMode::Auto
+    }
+}
+
+impl ImeToggleMode {
+    pub fn uses_caps_lock(self) -> bool {
+        matches!(self, ImeToggleMode::Auto | ImeToggleMode::CapsLock | ImeToggleMode::BothCmd)
+    }
+
+    pub fn uses_right_cmd_tap(self) -> bool {
+        matches!(self, ImeToggleMode::Auto | ImeToggleMode::RightCmd | ImeToggleMode::BothCmd)
+    }
+
+    pub fn uses_left_cmd_tap(self) -> bool {
+        matches!(self, ImeToggleMode::LeftCmd | ImeToggleMode::BothCmd)
+    }
+
+    pub fn uses_karabiner_ime_keys(self) -> bool {
+        self != ImeToggleMode::Off
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SmartKeyMapConfig {
     /// Automatically swap macOS Command (Meta) and Windows Control when controlling a different OS.
     pub swap_cmd_ctrl_across_os: bool,
+    /// How macOS Han/Eng (한영 전환) keys map to Windows `VK_HANGUL`.
+    #[serde(default)]
+    pub ime_toggle_mode: ImeToggleMode,
 }
 
 impl Default for SmartKeyMapConfig {
     fn default() -> Self {
         Self {
             swap_cmd_ctrl_across_os: true,
+            ime_toggle_mode: ImeToggleMode::Auto,
         }
     }
 }
 
+/// Returns true for macOS Karabiner / hidutil / JIS IME trigger keys (`F13`..`F20`,
+/// `kVK_JIS_Eisu = 0x66`, `kVK_JIS_Kana = 0x68`).
+pub fn is_macos_ime_trigger_key(key: LogicalKey) -> bool {
+    match key {
+        LogicalKey::Raw(code) if (code & MACOS_EXT_KEY_TAG) != 0 => {
+            let mac_vk = (code & 0xFFFF) as u16;
+            matches!(
+                mac_vk,
+                0x69 // F13
+                    | 0x6B // F14
+                    | 0x71 // F15
+                    | 0x6A // F16
+                    | 0x40 // F17
+                    | 0x4F // F18 (most common Karabiner Right-Cmd -> Han/Eng)
+                    | 0x50 // F19
+                    | 0x5A // F20
+                    | 0x66 // JIS Eisu / Lang2
+                    | 0x68 // JIS Kana / Lang1
+            )
+        }
+        _ => false,
+    }
+}
+
 /// Translates a logical key between source OS and destination OS for natural shortcuts
-/// (e.g., Cmd+C on Mac triggers Ctrl+C on Windows, and vice versa).
+/// (e.g., Cmd+C on Mac triggers Ctrl+C on Windows, and macOS Karabiner F18/Kana triggers `VK_HANGUL`).
 pub fn translate_key_for_peer(
     key: LogicalKey,
     source_os: OsType,
     target_os: OsType,
     cfg: &SmartKeyMapConfig,
 ) -> LogicalKey {
+    // Translate macOS Karabiner / JIS IME keys -> Windows VK_HANGUL (0x15)
+    if source_os == OsType::MacOS
+        && target_os == OsType::Windows
+        && cfg.ime_toggle_mode.uses_karabiner_ime_keys()
+        && is_macos_ime_trigger_key(key)
+    {
+        return LogicalKey::Raw(RAW_KEY_HANGUL);
+    }
+
     if !cfg.swap_cmd_ctrl_across_os || source_os == target_os {
         return key;
     }
@@ -68,6 +157,11 @@ pub fn macos_keycode_to_logical(code: u16) -> LogicalKey {
         0x7A => F1, 0x78 => F2, 0x63 => F3, 0x76 => F4, 0x60 => F5, 0x61 => F6,
         0x62 => F7, 0x64 => F8, 0x65 => F9, 0x6D => F10, 0x67 => F11, 0x6F => F12,
         0x7B => ArrowLeft, 0x7C => ArrowRight, 0x7D => ArrowDown, 0x7E => ArrowUp,
+        // Tag macOS extended/IME keys (F13..F20, JIS Eisu/Kana) with MACOS_EXT_KEY_TAG
+        // so they never accidentally turn into 'O'/'P' on Windows!
+        0x69 | 0x6B | 0x71 | 0x6A | 0x40 | 0x4F | 0x50 | 0x5A | 0x66 | 0x68 => {
+            Raw(MACOS_EXT_KEY_TAG | (code as u32))
+        }
         other => Raw(other as u32),
     }
 }
@@ -95,6 +189,7 @@ pub fn logical_to_macos_keycode(key: LogicalKey) -> Option<u16> {
         F1 => 0x7A, F2 => 0x78, F3 => 0x63, F4 => 0x76, F5 => 0x60, F6 => 0x61,
         F7 => 0x62, F8 => 0x64, F9 => 0x65, F10 => 0x6D, F11 => 0x67, F12 => 0x6F,
         ArrowLeft => 0x7B, ArrowRight => 0x7C, ArrowDown => 0x7D, ArrowUp => 0x7E,
+        Raw(code) if (code & MACOS_EXT_KEY_TAG) != 0 => (code & 0xFFFF) as u16,
         Raw(code) if code <= u16::MAX as u32 => code as u16,
         _ => return None,
     })
@@ -126,6 +221,7 @@ pub fn windows_vk_to_logical(vk: u16) -> LogicalKey {
         0xA4 | 0x12 => AltLeft, 0xA5 => AltRight,
         0x5B => MetaLeft, 0x5C => MetaRight,
         0x14 => CapsLock,
+        0x15 => Raw(RAW_KEY_HANGUL), // VK_HANGUL / VK_KANA
         0xAF => VolumeUp, 0xAE => VolumeDown, 0xAD => VolumeMute,
         0xB3 => MediaPlayPause, 0xB0 => MediaNext, 0xB1 => MediaPrev,
         0x2C => PrintScreen,
@@ -162,6 +258,19 @@ pub fn logical_to_windows_vk(key: LogicalKey) -> Option<u16> {
         VolumeUp => 0xAF, VolumeDown => 0xAE, VolumeMute => 0xAD,
         MediaPlayPause => 0xB3, MediaNext => 0xB0, MediaPrev => 0xB1,
         PrintScreen => 0x2C,
+        // Never leak macOS-tagged extended keys (e.g. F18 = 0x4F) as Windows ASCII keys
+        Raw(code) if (code & MACOS_EXT_KEY_TAG) != 0 => match (code & 0xFFFF) as u16 {
+            0x69 => 0x7C, // VK_F13
+            0x6B => 0x7D, // VK_F14
+            0x71 => 0x7E, // VK_F15
+            0x6A => 0x7F, // VK_F16
+            0x40 => 0x80, // VK_F17
+            0x4F => 0x81, // VK_F18
+            0x50 => 0x82, // VK_F19
+            0x5A => 0x83, // VK_F20
+            0x66 | 0x68 => RAW_KEY_HANGUL as u16,
+            _ => return None,
+        },
         Raw(code) if code <= u16::MAX as u32 => code as u16,
         _ => return None,
     })
@@ -191,6 +300,15 @@ pub fn dom_code_to_logical(code: &str) -> Option<LogicalKey> {
         "ArrowLeft" => ArrowLeft, "ArrowRight" => ArrowRight,
         "F1" => F1, "F2" => F2, "F3" => F3, "F4" => F4, "F5" => F5, "F6" => F6,
         "F7" => F7, "F8" => F8, "F9" => F9, "F10" => F10, "F11" => F11, "F12" => F12,
+        "F13" => Raw(MACOS_EXT_KEY_TAG | 0x69),
+        "F14" => Raw(MACOS_EXT_KEY_TAG | 0x6B),
+        "F15" => Raw(MACOS_EXT_KEY_TAG | 0x71),
+        "F16" => Raw(MACOS_EXT_KEY_TAG | 0x6A),
+        "F17" => Raw(MACOS_EXT_KEY_TAG | 0x40),
+        "F18" => Raw(MACOS_EXT_KEY_TAG | 0x4F),
+        "F19" => Raw(MACOS_EXT_KEY_TAG | 0x50),
+        "F20" => Raw(MACOS_EXT_KEY_TAG | 0x5A),
+        "Lang1" | "Lang2" | "KanaMode" | "Convert" | "NonConvert" => Raw(RAW_KEY_HANGUL),
         "ShiftLeft" => ShiftLeft, "ShiftRight" => ShiftRight,
         "ControlLeft" => ControlLeft, "ControlRight" => ControlRight,
         "AltLeft" => AltLeft, "AltRight" => AltRight,
@@ -206,7 +324,7 @@ mod tests {
 
     #[test]
     fn smart_modifier_swaps_between_mac_and_windows() {
-        let cfg = SmartKeyMapConfig { swap_cmd_ctrl_across_os: true };
+        let cfg = SmartKeyMapConfig::default();
         assert_eq!(
             translate_key_for_peer(LogicalKey::MetaLeft, OsType::MacOS, OsType::Windows, &cfg),
             LogicalKey::ControlLeft
@@ -220,6 +338,25 @@ mod tests {
             translate_key_for_peer(LogicalKey::MetaLeft, OsType::MacOS, OsType::MacOS, &cfg),
             LogicalKey::MetaLeft
         );
+    }
+
+    #[test]
+    fn macos_karabiner_f18_and_kana_translate_to_windows_hangul_not_letter_o() {
+        let cfg = SmartKeyMapConfig::default();
+        // macOS F18 (0x4F) is the most common Karabiner Right-Cmd -> Han/Eng mapping
+        let f18 = macos_keycode_to_logical(0x4F);
+        assert!(is_macos_ime_trigger_key(f18));
+        let translated = translate_key_for_peer(f18, OsType::MacOS, OsType::Windows, &cfg);
+        assert_eq!(translated, LogicalKey::Raw(RAW_KEY_HANGUL));
+        assert_eq!(logical_to_windows_vk(translated), Some(0x15));
+
+        // Even with IME toggle disabled, F18 must map to VK_F18 (0x81), NEVER letter 'O' (0x4F)!
+        let off_cfg = SmartKeyMapConfig {
+            swap_cmd_ctrl_across_os: true,
+            ime_toggle_mode: ImeToggleMode::Off,
+        };
+        let passthrough = translate_key_for_peer(f18, OsType::MacOS, OsType::Windows, &off_cfg);
+        assert_eq!(logical_to_windows_vk(passthrough), Some(0x81));
     }
 
     #[test]

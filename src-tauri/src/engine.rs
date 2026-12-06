@@ -4,7 +4,7 @@ use cross_remote_core::discovery::{
     classify_interface, interface_fingerprint, list_local_interfaces, now_ms, DiscoveredEndpoint,
     DiscoveredPeer, DiscoveryService, LocalInterfaceInfo,
 };
-use cross_remote_core::keymap::translate_key_for_peer;
+use cross_remote_core::keymap::{translate_key_for_peer, RAW_KEY_HANGUL};
 use cross_remote_core::layout::{
     compute_entry_coordinates, has_neighbor_on_edge, EdgeSwitchDetector, PeerPlacement,
     ScreenBounds,
@@ -31,7 +31,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tauri::{AppHandle, Emitter};
@@ -242,6 +242,8 @@ pub struct EngineState {
     pending_pairings: Arc<Mutex<HashMap<String, oneshot::Sender<bool>>>>,
     input_grabbed: Arc<AtomicBool>,
     shortcuts_enabled: Arc<AtomicBool>,
+    /// Outgoing relative cursor speed multiplier stored as integer percent (e.g. 70 = 0.70x).
+    cursor_sensitivity_pct: Arc<AtomicU32>,
     edge_detector: Arc<Mutex<EdgeSwitchDetector>>,
     clipboard_bridge: Arc<Mutex<ClipboardBridge>>,
     clipboard_history: Arc<RwLock<VecDeque<ClipboardHistoryItem>>>,
@@ -318,6 +320,9 @@ impl EngineState {
         )));
 
         let shortcuts_enabled = Arc::new(AtomicBool::new(config.global_shortcuts_enabled));
+        let cursor_sensitivity_pct = Arc::new(AtomicU32::new(
+            (config.cursor_sensitivity.clamp(0.25, 2.0) * 100.0).round() as u32,
+        ));
         let remote_video_cfg = Arc::new(RwLock::new(config.remote_video.clone()));
 
         let engine = Arc::new(Self {
@@ -335,6 +340,7 @@ impl EngineState {
             pending_pairings: Arc::new(Mutex::new(HashMap::new())),
             input_grabbed: Arc::new(AtomicBool::new(false)),
             shortcuts_enabled,
+            cursor_sensitivity_pct,
             edge_detector,
             clipboard_bridge: Arc::new(Mutex::new(ClipboardBridge::new())),
             clipboard_history: Arc::new(RwLock::new(VecDeque::with_capacity(30))),
@@ -1040,9 +1046,15 @@ impl EngineState {
 
         let engine = self.clone();
         tauri::async_runtime::spawn(async move {
+            // Tracks pending macOS Han/Eng (한영 전환) tap keys (CapsLock / Right Cmd / Left Cmd)
+            // so clean standalone taps trigger Windows VK_HANGUL while combos (Cmd+C, Cmd+Click)
+            // and long-held Caps Lock continue to work naturally.
+            let mut ime_tap_pending: Option<(LogicalKey, Instant, bool /* tainted */, bool /* deferred_down */)> = None;
+
             while let Some(ev) = async_rx.recv().await {
                 match ev {
                     CapturedLocalInput::LocalCursorPos { x, y } => {
+                        ime_tap_pending = None;
                         // Only evaluate edge switching when actively connected to a peer
                         let active_peer_id = {
                             let snap = engine.session_snapshot.read().await;
@@ -1069,10 +1081,28 @@ impl EngineState {
                         }
                     }
                     CapturedLocalInput::MouseMoveRel { dx, dy } => {
+                        let scale =
+                            (engine.cursor_sensitivity_pct.load(Ordering::Relaxed) as f64) / 100.0;
                         engine.input_events_sent.fetch_add(1, Ordering::Relaxed);
-                        engine.enqueue_mouse_move_rel(dx, dy).await;
+                        engine.enqueue_mouse_move_rel(dx * scale, dy * scale).await;
                     }
                     CapturedLocalInput::MouseButton { button, pressed } => {
+                        if let Some((pending_key, _, ref mut tainted, ref mut deferred_down)) =
+                            ime_tap_pending
+                        {
+                            *tainted = true;
+                            if *deferred_down {
+                                *deferred_down = false;
+                                let mapped = engine.map_outgoing_key(pending_key).await;
+                                engine.outgoing_pressed_keys.lock().await.insert(mapped);
+                                engine
+                                    .send_to_peer(Message::Input(InputEvent::Key {
+                                        key: mapped,
+                                        pressed: true,
+                                    }))
+                                    .await;
+                            }
+                        }
                         {
                             let mut set = engine.outgoing_pressed_buttons.lock().await;
                             if pressed {
@@ -1090,6 +1120,9 @@ impl EngineState {
                             .await;
                     }
                     CapturedLocalInput::MouseScroll { dx, dy, smooth } => {
+                        if let Some((_, _, ref mut tainted, _)) = ime_tap_pending {
+                            *tainted = true;
+                        }
                         engine.input_events_sent.fetch_add(1, Ordering::Relaxed);
                         engine
                             .send_to_peer(Message::Input(InputEvent::MouseScroll {
@@ -1100,6 +1133,125 @@ impl EngineState {
                             .await;
                     }
                     CapturedLocalInput::Key { key, pressed } => {
+                        let peer_os = engine
+                            .session_snapshot
+                            .read()
+                            .await
+                            .peer
+                            .as_ref()
+                            .map(|p| p.os)
+                            .unwrap_or(OsType::current());
+                        let km_cfg = engine.config.read().await.smart_keymap.clone();
+                        let mac_to_win =
+                            OsType::current() == OsType::MacOS && peer_os == OsType::Windows;
+
+                        if mac_to_win {
+                            let is_caps_ime = key == LogicalKey::CapsLock
+                                && km_cfg.ime_toggle_mode.uses_caps_lock();
+                            let is_cmd_ime = (key == LogicalKey::MetaRight
+                                && km_cfg.ime_toggle_mode.uses_right_cmd_tap())
+                                || (key == LogicalKey::MetaLeft
+                                    && km_cfg.ime_toggle_mode.uses_left_cmd_tap());
+
+                            if is_caps_ime {
+                                if pressed {
+                                    if ime_tap_pending.as_ref().map(|(k, _, _, _)| *k)
+                                        != Some(LogicalKey::CapsLock)
+                                    {
+                                        ime_tap_pending =
+                                            Some((LogicalKey::CapsLock, Instant::now(), false, false));
+                                    }
+                                    continue;
+                                } else if let Some((LogicalKey::CapsLock, started, tainted, _)) =
+                                    ime_tap_pending.take()
+                                {
+                                    let send_key = if !tainted
+                                        && started.elapsed() < Duration::from_millis(450)
+                                    {
+                                        LogicalKey::Raw(RAW_KEY_HANGUL)
+                                    } else {
+                                        LogicalKey::CapsLock
+                                    };
+                                    engine.input_events_sent.fetch_add(2, Ordering::Relaxed);
+                                    engine
+                                        .send_to_peer(Message::Input(InputEvent::Key {
+                                            key: send_key,
+                                            pressed: true,
+                                        }))
+                                        .await;
+                                    engine
+                                        .send_to_peer(Message::Input(InputEvent::Key {
+                                            key: send_key,
+                                            pressed: false,
+                                        }))
+                                        .await;
+                                    continue;
+                                }
+                            } else if is_cmd_ime {
+                                if pressed {
+                                    // If Cmd<->Ctrl swap is ON, send Ctrl down immediately (0ms latency for Cmd+C/V!).
+                                    // If swap is OFF, defer Win key down so standalone tap won't pop open Windows Start menu.
+                                    let defer = !km_cfg.swap_cmd_ctrl_across_os;
+                                    ime_tap_pending = Some((key, Instant::now(), false, defer));
+                                    if defer {
+                                        continue;
+                                    }
+                                } else if let Some((pending_key, started, tainted, deferred)) =
+                                    ime_tap_pending.take()
+                                {
+                                    if pending_key == key {
+                                        if !deferred {
+                                            let mapped = engine.map_outgoing_key(key).await;
+                                            engine.outgoing_pressed_keys.lock().await.remove(&mapped);
+                                            engine.input_events_sent.fetch_add(1, Ordering::Relaxed);
+                                            engine
+                                                .send_to_peer(Message::Input(InputEvent::Key {
+                                                    key: mapped,
+                                                    pressed: false,
+                                                }))
+                                                .await;
+                                        }
+                                        if !tainted
+                                            && started.elapsed() < Duration::from_millis(380)
+                                        {
+                                            engine.input_events_sent.fetch_add(2, Ordering::Relaxed);
+                                            engine
+                                                .send_to_peer(Message::Input(InputEvent::Key {
+                                                    key: LogicalKey::Raw(RAW_KEY_HANGUL),
+                                                    pressed: true,
+                                                }))
+                                                .await;
+                                            engine
+                                                .send_to_peer(Message::Input(InputEvent::Key {
+                                                    key: LogicalKey::Raw(RAW_KEY_HANGUL),
+                                                    pressed: false,
+                                                }))
+                                                .await;
+                                        }
+                                        continue;
+                                    } else {
+                                        // Restore unrelated pending key
+                                        ime_tap_pending = Some((pending_key, started, true, deferred));
+                                    }
+                                }
+                            } else if let Some((pending_key, _, ref mut tainted, ref mut deferred)) =
+                                ime_tap_pending
+                            {
+                                *tainted = true;
+                                if *deferred {
+                                    *deferred = false;
+                                    let mapped = engine.map_outgoing_key(pending_key).await;
+                                    engine.outgoing_pressed_keys.lock().await.insert(mapped);
+                                    engine
+                                        .send_to_peer(Message::Input(InputEvent::Key {
+                                            key: mapped,
+                                            pressed: true,
+                                        }))
+                                        .await;
+                                }
+                            }
+                        }
+
                         let mapped = engine.map_outgoing_key(key).await;
                         {
                             let mut set = engine.outgoing_pressed_keys.lock().await;
@@ -3433,6 +3585,35 @@ impl EngineState {
     pub async fn send_remote_input(&self, event: InputEvent) -> Result<()> {
         let ev = match event {
             InputEvent::Key { key, pressed } => {
+                let peer_os = self
+                    .session_snapshot
+                    .read()
+                    .await
+                    .peer
+                    .as_ref()
+                    .map(|p| p.os)
+                    .unwrap_or(OsType::current());
+                let km_cfg = self.config.read().await.smart_keymap.clone();
+                if OsType::current() == OsType::MacOS
+                    && peer_os == OsType::Windows
+                    && key == LogicalKey::CapsLock
+                    && km_cfg.ime_toggle_mode.uses_caps_lock()
+                {
+                    if pressed {
+                        self.input_events_sent.fetch_add(2, Ordering::Relaxed);
+                        self.send_to_peer(Message::Input(InputEvent::Key {
+                            key: LogicalKey::Raw(RAW_KEY_HANGUL),
+                            pressed: true,
+                        }))
+                        .await;
+                        self.send_to_peer(Message::Input(InputEvent::Key {
+                            key: LogicalKey::Raw(RAW_KEY_HANGUL),
+                            pressed: false,
+                        }))
+                        .await;
+                    }
+                    return Ok(());
+                }
                 let mapped = self.map_outgoing_key(key).await;
                 InputEvent::Key {
                     key: mapped,
@@ -3899,9 +4080,13 @@ impl EngineState {
             }
         }
 
-        // Apply global shortcuts flag immediately
+        // Apply global shortcuts flag & cursor sensitivity immediately
         self.shortcuts_enabled
             .store(new_cfg.global_shortcuts_enabled, Ordering::Relaxed);
+        self.cursor_sensitivity_pct.store(
+            (new_cfg.cursor_sensitivity.clamp(0.25, 2.0) * 100.0).round() as u32,
+            Ordering::Relaxed,
+        );
 
         {
             let mut det = self.edge_detector.lock().await;

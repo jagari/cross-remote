@@ -424,12 +424,13 @@ pub fn inject_input(event: InputEvent, displays: &[DisplayInfo]) -> Result<()> {
                 if !pressed {
                     flags |= KEYEVENTF_KEYUP;
                 }
+                let scan_code: u16 = if vk == 0x15 { 0x00F2 } else { 0 };
                 let input = INPUT {
                     r#type: INPUT_KEYBOARD,
                     Anonymous: INPUT_0 {
                         ki: KEYBDINPUT {
                             wVk: VIRTUAL_KEY(vk),
-                            wScan: 0,
+                            wScan: scan_code,
                             dwFlags: flags,
                             time: 0,
                             dwExtraInfo: 0,
