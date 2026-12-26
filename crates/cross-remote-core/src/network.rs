@@ -10,6 +10,7 @@ use tracing::{debug, info};
 
 use crate::crypto::{handshake_stream, HandshakeRole, IdentityKeyPair, SessionCipher};
 use crate::discovery::{classify_socket_transport, DiscoveredEndpoint};
+use crate::p2p::IrohEstablished;
 use crate::protocol::{LinkTransport, TransportProtocol};
 use crate::quic::{QuicEstablished, QuicNode};
 
@@ -20,17 +21,22 @@ pub struct EstablishedConnection {
     pub transport: LinkTransport,
 }
 
-/// Unified authenticated transport handle: prefers multi-stream QUIC (zero HoL blocking)
-/// and seamlessly falls back to TCP when UDP is blocked or connecting via TCP Relay.
+/// Unified authenticated transport handle:
+/// - `Quic`: direct LAN/USB/VPN multi-stream QUIC (lowest latency, zero HoL)
+/// - `Iroh`: global WAN NAT-traversing multi-stream QUIC P2P (automatic hole-punching + relay fallback)
+/// - `Tcp`: direct TCP fallback or legacy self-hosted TCP Relay
 pub enum EstablishedTransport {
     Quic(QuicEstablished),
+    Iroh(IrohEstablished),
     Tcp(EstablishedConnection),
 }
 
 impl EstablishedTransport {
     pub fn protocol(&self) -> TransportProtocol {
         match self {
-            EstablishedTransport::Quic(_) => TransportProtocol::Quic,
+            EstablishedTransport::Quic(_) | EstablishedTransport::Iroh(_) => {
+                TransportProtocol::Quic
+            }
             EstablishedTransport::Tcp(_) => TransportProtocol::Tcp,
         }
     }
@@ -38,6 +44,7 @@ impl EstablishedTransport {
     pub fn remote_addr(&self) -> &str {
         match self {
             EstablishedTransport::Quic(q) => &q.remote_addr,
+            EstablishedTransport::Iroh(i) => &i.remote_addr,
             EstablishedTransport::Tcp(t) => &t.remote_addr,
         }
     }
@@ -45,6 +52,7 @@ impl EstablishedTransport {
     pub fn transport(&self) -> LinkTransport {
         match self {
             EstablishedTransport::Quic(q) => q.transport,
+            EstablishedTransport::Iroh(i) => i.transport,
             EstablishedTransport::Tcp(t) => t.transport,
         }
     }
@@ -52,8 +60,15 @@ impl EstablishedTransport {
     pub fn peer_public_key_b64(&self) -> &str {
         match self {
             EstablishedTransport::Quic(q) => &q.cipher.peer_public_key_b64,
+            EstablishedTransport::Iroh(i) => &i.cipher.peer_public_key_b64,
             EstablishedTransport::Tcp(t) => &t.cipher.peer_public_key_b64,
         }
+    }
+}
+
+impl From<IrohEstablished> for EstablishedTransport {
+    fn from(i: IrohEstablished) -> Self {
+        EstablishedTransport::Iroh(i)
     }
 }
 

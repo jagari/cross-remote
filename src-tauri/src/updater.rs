@@ -8,7 +8,12 @@ use tokio::fs::File;
 use tokio::io::AsyncWriteExt;
 use tracing::info;
 
-const GITHUB_RELEASES_LATEST_URL: &str =
+const GITHUB_REPO: &str = "jagari/cross-remote";
+const GITHUB_LATEST_MANIFEST_URL: &str =
+    "https://github.com/jagari/cross-remote/releases/latest/download/latest.json";
+const GITHUB_RELEASES_WEB_LATEST_URL: &str =
+    "https://github.com/jagari/cross-remote/releases/latest";
+const GITHUB_RELEASES_API_LATEST_URL: &str =
     "https://api.github.com/repos/jagari/cross-remote/releases/latest";
 
 pub fn current_version() -> &'static str {
@@ -112,14 +117,181 @@ fn select_platform_asset(assets: &[GhAsset]) -> Option<&GhAsset> {
     }
 }
 
-pub async fn check_for_updates() -> Result<UpdateInfo> {
-    let client = reqwest::Client::builder()
-        .user_agent(format!("CrossRemote/{}", current_version()))
-        .timeout(std::time::Duration::from_secs(12))
-        .build()?;
+#[derive(Debug, Deserialize)]
+struct StaticReleaseManifest {
+    version: String,
+    #[serde(default)]
+    release_url: String,
+    #[serde(default)]
+    release_notes: String,
+    #[serde(default)]
+    assets: Vec<StaticManifestAsset>,
+}
 
+#[derive(Debug, Deserialize)]
+struct StaticManifestAsset {
+    name: String,
+    download_url: String,
+    #[serde(default)]
+    size: u64,
+    #[serde(default)]
+    sha256: Option<String>,
+}
+
+fn extract_tag_from_release_url(url: &str) -> Option<String> {
+    let (_, after) = url.split_once("/releases/tag/")?;
+    let tag = after.split(['?', '#', '/']).next()?.trim();
+    if tag.is_empty() {
+        None
+    } else {
+        Some(tag.to_string())
+    }
+}
+
+/// Deterministic candidate asset filenames published by our release workflow for the current OS.
+fn platform_candidate_asset_names(version: &str) -> Vec<String> {
+    let v = version.trim().trim_start_matches(['v', 'V']);
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    {
+        vec![
+            format!("Cross.Remote_{}_macOS-AppleSilicon.app.tar.gz", v),
+            format!("Cross.Remote_{}_macOS-AppleSilicon.dmg", v),
+        ]
+    }
+    #[cfg(all(target_os = "macos", target_arch = "x86_64"))]
+    {
+        vec![
+            format!("Cross.Remote_{}_macOS-Intel.app.tar.gz", v),
+            format!("Cross.Remote_{}_macOS-Intel.dmg", v),
+        ]
+    }
+    #[cfg(target_os = "windows")]
+    {
+        vec![
+            format!("Cross.Remote_{}_Windows-x64-setup.exe", v),
+            format!("Cross.Remote_{}_Windows-x64.msi", v),
+        ]
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    {
+        let _ = v;
+        vec![]
+    }
+}
+
+/// Primary (Zero Rate-Limit): fetches `latest.json` directly from GitHub's global CDN
+/// (`releases/latest/download/latest.json`) — never touches the 60 req/hr `api.github.com` quota.
+async fn check_via_cdn_manifest(client: &reqwest::Client) -> Result<UpdateInfo> {
     let resp = client
-        .get(GITHUB_RELEASES_LATEST_URL)
+        .get(GITHUB_LATEST_MANIFEST_URL)
+        .send()
+        .await
+        .context("failed to reach latest.json manifest")?;
+    if !resp.status().is_success() {
+        bail!("latest.json returned HTTP {}", resp.status());
+    }
+    let manifest: StaticReleaseManifest = resp
+        .json()
+        .await
+        .context("invalid latest.json manifest")?;
+
+    let current = current_version().to_string();
+    let latest = manifest.version.trim_start_matches(['v', 'V']).to_string();
+    let update_available = is_newer_version(&current, &latest);
+
+    let gh_assets: Vec<GhAsset> = manifest
+        .assets
+        .into_iter()
+        .map(|a| GhAsset {
+            name: a.name,
+            browser_download_url: a.download_url,
+            size: a.size,
+            digest: a.sha256.map(|h| format!("sha256:{}", h)),
+        })
+        .collect();
+    let asset = select_platform_asset(&gh_assets);
+    let expected_sha256 = asset.and_then(|a| {
+        a.digest
+            .as_deref()
+            .and_then(|d| d.strip_prefix("sha256:"))
+            .map(|s| s.to_ascii_lowercase())
+    });
+
+    let release_url = if manifest.release_url.trim().is_empty() {
+        format!("https://github.com/{}/releases/tag/v{}", GITHUB_REPO, latest)
+    } else {
+        manifest.release_url
+    };
+
+    Ok(UpdateInfo {
+        current_version: current,
+        latest_version: latest,
+        update_available,
+        release_url,
+        release_notes: manifest.release_notes,
+        asset_name: asset.map(|a| a.name.clone()),
+        download_url: asset.map(|a| a.browser_download_url.clone()),
+        asset_size: asset.map(|a| a.size),
+        expected_sha256,
+    })
+}
+
+/// Secondary (Zero Rate-Limit): follows the HTTP 302 redirect on `github.com/.../releases/latest`
+/// -> `.../releases/tag/vX.Y.Z` and verifies the deterministic OS asset URL via `HEAD`.
+/// Works even on releases created before `latest.json` existed, with ZERO GitHub API quota usage!
+async fn check_via_web_redirect(client: &reqwest::Client) -> Result<UpdateInfo> {
+    let resp = client
+        .head(GITHUB_RELEASES_WEB_LATEST_URL)
+        .send()
+        .await
+        .context("failed to reach GitHub Releases page")?;
+    if !resp.status().is_success() {
+        bail!("GitHub Releases redirect returned HTTP {}", resp.status());
+    }
+
+    let final_url = resp.url().as_str().to_string();
+    let tag = extract_tag_from_release_url(&final_url)
+        .context("could not parse latest release tag from redirect URL")?;
+    let current = current_version().to_string();
+    let latest = tag.trim_start_matches(['v', 'V']).to_string();
+    let update_available = is_newer_version(&current, &latest);
+
+    let mut chosen_name: Option<String> = None;
+    let mut chosen_url: Option<String> = None;
+    let mut chosen_size: Option<u64> = None;
+
+    for candidate in platform_candidate_asset_names(&latest) {
+        let url = format!(
+            "https://github.com/{}/releases/download/{}/{}",
+            GITHUB_REPO, tag, candidate
+        );
+        if let Ok(head) = client.head(&url).send().await {
+            if head.status().is_success() {
+                chosen_size = head.content_length();
+                chosen_name = Some(candidate);
+                chosen_url = Some(url);
+                break;
+            }
+        }
+    }
+
+    Ok(UpdateInfo {
+        current_version: current,
+        latest_version: latest.clone(),
+        update_available,
+        release_url: final_url,
+        release_notes: format!("Cross Remote v{}", latest),
+        asset_name: chosen_name,
+        download_url: chosen_url,
+        asset_size: chosen_size,
+        expected_sha256: None,
+    })
+}
+
+/// Last-resort fallback: GitHub REST API (subject to 60 req/hr per-IP unauthenticated limit).
+async fn check_via_github_api(client: &reqwest::Client) -> Result<UpdateInfo> {
+    let resp = client
+        .get(GITHUB_RELEASES_API_LATEST_URL)
         .header("Accept", "application/vnd.github+json")
         .send()
         .await
@@ -153,6 +325,26 @@ pub async fn check_for_updates() -> Result<UpdateInfo> {
         asset_size: asset.map(|a| a.size),
         expected_sha256,
     })
+}
+
+pub async fn check_for_updates() -> Result<UpdateInfo> {
+    let client = reqwest::Client::builder()
+        .user_agent(format!("CrossRemote/{}", current_version()))
+        .timeout(std::time::Duration::from_secs(12))
+        .build()?;
+
+    // 1) Fast CDN `latest.json` (unlimited quota + SHA-256)
+    if let Ok(info) = check_via_cdn_manifest(&client).await {
+        return Ok(info);
+    }
+
+    // 2) Web redirect fallback (`releases/latest` -> `releases/tag/vX.Y.Z`, unlimited quota!)
+    if let Ok(info) = check_via_web_redirect(&client).await {
+        return Ok(info);
+    }
+
+    // 3) Legacy REST API fallback
+    check_via_github_api(&client).await
 }
 
 fn emit_progress(app: &AppHandle, stage: &str, dl: u64, total: u64, message: impl Into<String>) {
@@ -648,6 +840,28 @@ Authority=Apple Root CA\n";
         assert_eq!(
             parse_keychain_identity(keychain_out).as_deref(),
             Some("Apple Development: dev@example.com (TEAM123)")
+        );
+    }
+
+    #[test]
+    fn extracts_tag_from_github_web_redirect_url() {
+        assert_eq!(
+            extract_tag_from_release_url(
+                "https://github.com/jagari/cross-remote/releases/tag/v0.8.1"
+            )
+            .as_deref(),
+            Some("v0.8.1")
+        );
+        assert_eq!(
+            extract_tag_from_release_url(
+                "https://github.com/jagari/cross-remote/releases/tag/v1.2.3?foo=bar"
+            )
+            .as_deref(),
+            Some("v1.2.3")
+        );
+        assert_eq!(
+            extract_tag_from_release_url("https://github.com/jagari/cross-remote/releases"),
+            None
         );
     }
 }

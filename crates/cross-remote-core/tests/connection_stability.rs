@@ -3,6 +3,7 @@ use cross_remote_core::discovery::{classify_socket_transport, interface_fingerpr
 use cross_remote_core::network::{
     decide_session_replacement, resolve_pairing_action, PairingAction, SessionReplaceDecision,
 };
+use cross_remote_core::p2p::{derive_p2p_endpoint_id, is_valid_p2p_endpoint_id, P2pNode};
 use cross_remote_core::protocol::{
     DeviceProfile, FileChunk, FrameEncoding, InputEvent, LinkQuality, LinkTransport, Message,
     OsType, ScreenFrame, TransportProtocol, PROTOCOL_VERSION,
@@ -464,4 +465,155 @@ async fn discovery_responds_immediately_to_unicast_active_probe() {
     let reply: serde_json::Value = serde_json::from_slice(&buf[..len]).unwrap();
     assert_eq!(reply["device_id"], "host-unit-test");
     assert_eq!(reply["is_probe"], false);
+}
+
+#[test]
+fn p2p_endpoint_id_is_deterministic_and_validated() {
+    let id1 = IdentityKeyPair::generate();
+    let id2 = IdentityKeyPair::generate();
+
+    let ep1_a = derive_p2p_endpoint_id(&id1).unwrap();
+    let ep1_b = derive_p2p_endpoint_id(&id1).unwrap();
+    let ep2 = derive_p2p_endpoint_id(&id2).unwrap();
+
+    assert_eq!(ep1_a, ep1_b, "Global P2P ID must be deterministic for an identity key");
+    assert_ne!(ep1_a, ep2, "Distinct identity keys must yield distinct Global P2P IDs");
+    assert!(is_valid_p2p_endpoint_id(&ep1_a));
+    assert!(!is_valid_p2p_endpoint_id("192.168.1.42:24800"));
+    assert!(!is_valid_p2p_endpoint_id("CR-1234-5678"));
+    assert!(!is_valid_p2p_endpoint_id(""));
+
+    // Priority hierarchy: UsbDirect > Ethernet > Wifi > Vpn > P2p > Relay
+    assert!(LinkTransport::Vpn.priority() > LinkTransport::P2p.priority());
+    assert!(LinkTransport::P2p.priority() > LinkTransport::Relay.priority());
+}
+
+#[tokio::test]
+async fn iroh_p2p_node_completes_e2ee_multistream_session() {
+    let id_a = IdentityKeyPair::generate();
+    let id_b = IdentityKeyPair::generate();
+
+    let node_a = P2pNode::start(&id_a, None).await.unwrap();
+    let node_b = P2pNode::start(&id_b, None).await.unwrap();
+
+    assert_eq!(node_a.endpoint_id(), derive_p2p_endpoint_id(&id_a).unwrap());
+    assert_eq!(node_b.endpoint_id(), derive_p2p_endpoint_id(&id_b).unwrap());
+    assert!(!node_a.is_custom_relay());
+
+    let nb = node_b.clone();
+    let idb = id_b.clone();
+    let accept_task = tokio::spawn(async move {
+        let inc = nb.accept().await.unwrap();
+        nb.accept_connection(inc, &idb).await.unwrap()
+    });
+
+    // Wait briefly for local socket address discovery on node_b
+    let mut target_addr = node_b.addr();
+    for _ in 0..20 {
+        if target_addr.ip_addrs().next().is_some() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        target_addr = node_b.addr();
+    }
+
+    let conn_a = node_a
+        .connect_addr(target_addr, &id_a, Duration::from_secs(10))
+        .await
+        .unwrap();
+    let conn_b = accept_task.await.unwrap();
+
+    assert_eq!(conn_a.cipher.sas_pin, conn_b.cipher.sas_pin);
+    assert_eq!(conn_a.transport, LinkTransport::P2p);
+    assert_eq!(conn_b.transport, LinkTransport::P2p);
+    assert_eq!(conn_a.remote_endpoint_id, node_b.endpoint_id());
+    assert_eq!(conn_b.remote_endpoint_id, node_a.endpoint_id());
+
+    // Derive Control, Bulk, and Media ciphers
+    let (mut a_bulk_tx, _) = conn_a.cipher.derive_bulk_pair().unwrap();
+    let (a_media_enc, _) = conn_a.cipher.derive_media_pair().unwrap();
+    let (mut a_ctrl_tx, _, _, _) = conn_a.cipher.split();
+
+    let (_, mut b_bulk_rx) = conn_b.cipher.derive_bulk_pair().unwrap();
+    let (_, b_media_dec) = conn_b.cipher.derive_media_pair().unwrap();
+    let (_, mut b_ctrl_rx, _, _) = conn_b.cipher.split();
+
+    let mut a_ctrl_send = conn_a.control_send;
+    let mut a_bulk_send = conn_a.bulk_send;
+    let mut b_ctrl_recv = conn_b.control_recv;
+    let mut b_bulk_recv = conn_b.bulk_recv;
+
+    // 1) Control stream: exchange Message::P2pIdentity
+    a_ctrl_tx
+        .send_counted(
+            &mut a_ctrl_send,
+            &Message::P2pIdentity {
+                endpoint_id: node_a.endpoint_id(),
+            },
+        )
+        .await
+        .unwrap();
+    let (ctrl_msg, _) = b_ctrl_rx.recv_counted(&mut b_ctrl_recv).await.unwrap();
+    assert_eq!(
+        ctrl_msg,
+        Message::P2pIdentity {
+            endpoint_id: node_a.endpoint_id()
+        }
+    );
+
+    // 2) Isolated Bulk stream
+    a_bulk_tx
+        .send_counted(
+            &mut a_bulk_send,
+            &Message::FileChunk(FileChunk {
+                transfer_id: "p2p-bulk".into(),
+                offset: 0,
+                data: vec![0x5Au8; 64 * 1024],
+            }),
+        )
+        .await
+        .unwrap();
+    let (bulk_msg, _) = b_bulk_rx.recv_counted(&mut b_bulk_recv).await.unwrap();
+    match bulk_msg {
+        Message::FileChunk(c) => {
+            assert_eq!(c.transfer_id, "p2p-bulk");
+            assert_eq!(c.data.len(), 64 * 1024);
+        }
+        other => panic!("expected FileChunk, got {:?}", other),
+    }
+
+    // 3) Per-frame Media uni-stream
+    let mut uni_tx = conn_a.connection.open_uni().await.unwrap();
+    let frame = ScreenFrame {
+        seq: 42,
+        display_index: 0,
+        width: 1280,
+        height: 720,
+        encoding: FrameEncoding::Jpeg,
+        timestamp_ms: 9999,
+        data: vec![0x7Fu8; 2048],
+    };
+    a_media_enc
+        .send_frame(&mut uni_tx, 42, &Message::ScreenFrame(frame))
+        .await
+        .unwrap();
+    uni_tx.finish().unwrap();
+
+    let mut uni_rx = conn_b.connection.accept_uni().await.unwrap();
+    let seq = b_media_dec.read_seq(&mut uni_rx).await.unwrap();
+    assert_eq!(seq, 42);
+    let (media_msg, _) = b_media_dec
+        .recv_frame_after_seq(&mut uni_rx, seq)
+        .await
+        .unwrap();
+    match media_msg {
+        Message::ScreenFrame(f) => {
+            assert_eq!(f.seq, 42);
+            assert_eq!(f.data.len(), 2048);
+        }
+        other => panic!("expected ScreenFrame, got {:?}", other),
+    }
+
+    node_a.close().await;
+    node_b.close().await;
 }

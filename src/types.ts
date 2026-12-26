@@ -5,6 +5,7 @@ export type LinkTransport =
   | "ethernet"
   | "wifi"
   | "vpn"
+  | "p2p"
   | "relay"
   | "unknown";
 
@@ -153,6 +154,7 @@ export interface SavedDevice {
   name: string;
   os: OsType;
   addresses: string[];
+  p2p_endpoint_id?: string | null;
   relay_server: string | null;
   relay_room_code: string | null;
   public_key_b64: string | null;
@@ -196,6 +198,8 @@ export interface AppConfig {
   secret_key_b64: string;
   control_port: number;
   discovery_port: number;
+  p2p_enabled?: boolean;
+  p2p_relay_url?: string;
   relay_server_addr: string;
   relay_room_code: string;
   prefer_wired: boolean;
@@ -284,6 +288,9 @@ export interface TransferItem {
 
 export interface LocalStatus {
   profile: DeviceProfile;
+  p2p_endpoint_id: string;
+  p2p_online: boolean;
+  p2p_custom_relay: boolean;
   interfaces: LocalInterfaceInfo[];
   permissions: PermissionStatus;
   config: AppConfig;
@@ -311,6 +318,9 @@ export interface DiagnosticsReport {
   uptime_secs: number;
   tcp_listener_ok: boolean;
   quic_listener_ok?: boolean;
+  p2p_online?: boolean;
+  p2p_custom_relay?: boolean;
+  p2p_endpoint_id?: string;
   control_port: number;
   discovery_port: number;
   connected: boolean;

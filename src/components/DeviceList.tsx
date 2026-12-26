@@ -38,6 +38,9 @@ import type {
 
 interface DeviceListProps {
   profile: DeviceProfile;
+  p2pEndpointId: string;
+  p2pOnline: boolean;
+  p2pCustomRelay: boolean;
   interfaces: LocalInterfaceInfo[];
   peers: DiscoveredPeer[];
   config: AppConfig;
@@ -50,6 +53,7 @@ interface DeviceListProps {
   onSaveDevice: (device: SavedDevice) => Promise<void>;
   onRemoveSavedDevice: (id: string) => Promise<void>;
   onConnectManualIp: (addr: string) => Promise<void>;
+  onConnectP2p: (endpointId: string) => Promise<void>;
   onConnectRelay: (relayAddr: string, roomCode: string) => Promise<void>;
   onToggleRelayHost: () => Promise<void>;
   onDisconnect: () => Promise<void>;
@@ -134,6 +138,9 @@ const HardwareScreenNode: React.FC<{
 
 export const DeviceList: React.FC<DeviceListProps> = ({
   profile,
+  p2pEndpointId,
+  p2pOnline,
+  p2pCustomRelay,
   interfaces,
   peers,
   config,
@@ -146,6 +153,7 @@ export const DeviceList: React.FC<DeviceListProps> = ({
   onSaveDevice,
   onRemoveSavedDevice,
   onConnectManualIp,
+  onConnectP2p,
   onConnectRelay,
   onToggleRelayHost,
   onDisconnect,
@@ -154,6 +162,7 @@ export const DeviceList: React.FC<DeviceListProps> = ({
   onForceSwitch,
 }) => {
   const [manualAddr, setManualAddr] = useState("");
+  const [p2pTargetId, setP2pTargetId] = useState("");
   const [relayAddr, setRelayAddr] = useState(config.relay_server_addr);
   const [relayCode, setRelayCode] = useState("");
   const [copiedText, setCopiedText] = useState<string | null>(null);
@@ -165,6 +174,7 @@ export const DeviceList: React.FC<DeviceListProps> = ({
   const [formName, setFormName] = useState("");
   const [formOs, setFormOs] = useState<OsType>("windows");
   const [formAddresses, setFormAddresses] = useState("");
+  const [formP2pId, setFormP2pId] = useState("");
   const [formRelayServer, setFormRelayServer] = useState("");
   const [formRelayCode, setFormRelayCode] = useState("");
 
@@ -193,6 +203,7 @@ export const DeviceList: React.FC<DeviceListProps> = ({
     setFormName("");
     setFormOs(profile.os === "macos" ? "windows" : "macos");
     setFormAddresses("");
+    setFormP2pId("");
     setFormRelayServer(config.relay_server_addr);
     setFormRelayCode("");
     setModalOpen(true);
@@ -203,6 +214,7 @@ export const DeviceList: React.FC<DeviceListProps> = ({
     setFormName(sd.name);
     setFormOs(sd.os);
     setFormAddresses(sd.addresses.join(", "));
+    setFormP2pId(sd.p2p_endpoint_id ?? "");
     setFormRelayServer(sd.relay_server ?? "");
     setFormRelayCode(sd.relay_room_code ?? "");
     setModalOpen(true);
@@ -221,6 +233,7 @@ export const DeviceList: React.FC<DeviceListProps> = ({
       name: formName.trim(),
       os: formOs,
       addresses,
+      p2p_endpoint_id: formP2pId.trim() || null,
       relay_server: formRelayServer.trim() || null,
       relay_room_code: formRelayCode.trim() ? formRelayCode.trim().toUpperCase() : null,
       public_key_b64: existing?.public_key_b64 ?? null,
@@ -529,7 +542,7 @@ export const DeviceList: React.FC<DeviceListProps> = ({
                             <span className="text-[13px] font-semibold text-[#12161F] truncate">
                               {sd.name}
                             </span>
-                            {liveBadge && (
+                            {liveBadge ? (
                               <span
                                 className={`inline-flex items-center gap-1 text-[10px] font-semibold px-1.5 py-0.5 rounded border shrink-0 ${liveBadge.className}`}
                               >
@@ -537,11 +550,18 @@ export const DeviceList: React.FC<DeviceListProps> = ({
                                   ? t.devices.wiredShort
                                   : t.transport[livePeer!.best_transport]}
                               </span>
-                            )}
+                            ) : sd.p2p_endpoint_id ? (
+                              <span className="inline-flex items-center gap-1 text-[10px] font-semibold px-1.5 py-0.5 rounded border shrink-0 bg-[#ECFEFF] text-[#0E7490] border-[#A5F3FC]">
+                                <Globe className="w-2.5 h-2.5" />
+                                {t.devices.p2pReadyBadge}
+                              </span>
+                            ) : null}
                           </div>
                           <div className="text-[11px] text-[#647084] font-mono-code truncate mt-0.5">
                             {sd.addresses[0] ??
-                              (sd.relay_room_code
+                              (sd.p2p_endpoint_id
+                                ? `P2P ${sd.p2p_endpoint_id.slice(0, 10)}…${sd.p2p_endpoint_id.slice(-4)}`
+                                : sd.relay_room_code
                                 ? `${t.devices.relayConfigured} ${sd.relay_room_code}`
                                 : sd.os === "macos"
                                 ? "macOS"
@@ -719,6 +739,28 @@ export const DeviceList: React.FC<DeviceListProps> = ({
                 )}
               </button>
             )}
+            {p2pEndpointId && (
+              <button
+                onClick={() => copyText(p2pEndpointId)}
+                className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md bg-white border border-[#A5F3FC] hover:border-[#0E7490] text-xs font-mono-code text-[#0E7490] transition-colors cursor-pointer"
+                title={t.devices.p2pCopyId}
+              >
+                <span
+                  className={`w-2 h-2 rounded-full ${
+                    p2pOnline ? "bg-[#0D9F6E]" : "bg-[#94A3B8]"
+                  }`}
+                />
+                <span className="font-sans text-[11px] font-semibold">P2P</span>
+                <span>
+                  {p2pEndpointId.slice(0, 6)}…{p2pEndpointId.slice(-4)}
+                </span>
+                {copiedText === p2pEndpointId ? (
+                  <Check className="w-3.5 h-3.5 text-[#0D9F6E]" />
+                ) : (
+                  <Copy className="w-3.5 h-3.5 text-[#0E7490]/75" />
+                )}
+              </button>
+            )}
             {session.relay_hosting && (
               <span className="text-[11px] font-semibold px-2 py-0.5 rounded bg-[#FFFBEB] text-[#B45309] border border-[#FDE68A]">
                 {t.devices.waitingRelay}
@@ -732,9 +774,7 @@ export const DeviceList: React.FC<DeviceListProps> = ({
             className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-white hover:bg-[#EEF1F5] border border-[#D5DBE4] text-xs font-semibold text-[#12161F] transition-colors cursor-pointer"
           >
             <Globe className="w-3.5 h-3.5 text-[#1E4BFF]" />
-            <span>
-              {lang === "ko" ? "직접 IP / 릴레이 연결" : "Manual IP & Relay"}
-            </span>
+            <span>{t.devices.advancedDockBtn}</span>
             {showAdvanced ? (
               <ChevronUp className="w-3.5 h-3.5 text-[#647084]" />
             ) : (
@@ -744,7 +784,91 @@ export const DeviceList: React.FC<DeviceListProps> = ({
         </div>
 
         {showAdvanced && (
-          <div className="p-5 border-t border-[#D5DBE4] grid grid-cols-1 lg:grid-cols-2 gap-6 bg-white">
+          <div className="p-5 border-t border-[#D5DBE4] space-y-5 bg-white">
+            {/* Cross-Network Global P2P (Zero Port Forwarding) */}
+            <div className="p-4 rounded-xl bg-[#F0FDFA] border border-[#99F6E4] space-y-3">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div>
+                  <div className="flex items-center gap-2">
+                    <Globe className="w-4 h-4 text-[#0E7490]" />
+                    <h4 className="text-xs font-bold text-[#12161F]">{t.devices.p2pTitle}</h4>
+                  </div>
+                  <p className="text-[11.5px] text-[#4B5566] mt-0.5">{t.devices.p2pDesc}</p>
+                </div>
+                <span
+                  className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-[11px] font-semibold border ${
+                    p2pOnline
+                      ? "bg-white text-[#047857] border-[#A7F3D0]"
+                      : "bg-white text-[#647084] border-[#CBD5E1]"
+                  }`}
+                >
+                  <span
+                    className={`w-2 h-2 rounded-full ${
+                      p2pOnline ? "bg-[#0D9F6E]" : "bg-[#94A3B8]"
+                    }`}
+                  />
+                  {p2pOnline
+                    ? `${t.devices.p2pOnlineTag} · ${
+                        p2pCustomRelay
+                          ? t.devices.p2pCustomRelayTag
+                          : t.devices.p2pBuiltInRelayTag
+                      }`
+                    : t.devices.p2pOfflineTag}
+                </span>
+              </div>
+
+              <div className="grid grid-cols-1 lg:grid-cols-2 gap-3">
+                <div className="space-y-1">
+                  <label className="text-[11px] font-semibold text-[#0E7490]">
+                    {t.devices.p2pMyIdLabel}
+                  </label>
+                  <div className="flex items-center gap-2 px-3 py-2 rounded-lg bg-white border border-[#CCFBF1]">
+                    <code className="flex-1 font-mono-code text-[11px] text-[#12161F] truncate">
+                      {p2pEndpointId || "—"}
+                    </code>
+                    {p2pEndpointId && (
+                      <button
+                        type="button"
+                        onClick={() => copyText(p2pEndpointId)}
+                        className="text-[#0E7490] hover:text-[#12161F] cursor-pointer shrink-0"
+                        title={t.devices.p2pCopyId}
+                      >
+                        {copiedText === p2pEndpointId ? (
+                          <Check className="w-3.5 h-3.5 text-[#0D9F6E]" />
+                        ) : (
+                          <Copy className="w-3.5 h-3.5" />
+                        )}
+                      </button>
+                    )}
+                  </div>
+                </div>
+
+                <div className="space-y-1">
+                  <label className="text-[11px] font-semibold text-[#0E7490]">
+                    {t.devices.p2pConnectBtn}
+                  </label>
+                  <div className="flex gap-2">
+                    <input
+                      type="text"
+                      value={p2pTargetId}
+                      onChange={(e) => setP2pTargetId(e.target.value)}
+                      placeholder={t.devices.p2pInputPlaceholder}
+                      className="flex-1 px-3 py-2 rounded-lg border border-[#CCFBF1] text-xs font-mono-code focus:outline-none focus:border-[#0E7490] bg-white"
+                    />
+                    <button
+                      type="button"
+                      disabled={busy || !p2pTargetId.trim() || !p2pOnline}
+                      onClick={() => onConnectP2p(p2pTargetId)}
+                      className="px-4 py-2 rounded-lg bg-[#0E7490] hover:bg-[#155E75] disabled:opacity-40 text-white text-xs font-semibold transition-colors cursor-pointer shrink-0"
+                    >
+                      {t.devices.p2pConnectBtn}
+                    </button>
+                  </div>
+                </div>
+              </div>
+            </div>
+
+            <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
             {/* Manual IP & Relay Join */}
             <div className="space-y-4">
               <div>
@@ -883,6 +1007,7 @@ export const DeviceList: React.FC<DeviceListProps> = ({
                 </button>
               </div>
             </div>
+            </div>
           </div>
         )}
       </section>
@@ -952,6 +1077,19 @@ export const DeviceList: React.FC<DeviceListProps> = ({
                   onChange={(e) => setFormAddresses(e.target.value)}
                   placeholder={t.devices.addressesPlaceholder}
                   className="mt-1 w-full px-3 py-2 rounded-lg border border-[#D5DBE4] text-xs font-mono-code bg-[#F8FAFC] focus:outline-none focus:border-[#1E4BFF]"
+                />
+              </div>
+
+              <div>
+                <label className="text-xs font-semibold text-[#4B5566]">
+                  {t.devices.p2pFieldOptional}
+                </label>
+                <input
+                  type="text"
+                  value={formP2pId}
+                  onChange={(e) => setFormP2pId(e.target.value)}
+                  placeholder={t.devices.p2pInputPlaceholder}
+                  className="mt-1 w-full px-3 py-2 rounded-lg border border-[#D5DBE4] text-xs font-mono-code bg-[#F8FAFC] focus:outline-none focus:border-[#0E7490]"
                 />
               </div>
 

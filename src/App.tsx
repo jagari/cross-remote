@@ -53,6 +53,9 @@ const FALLBACK_STATUS: LocalStatus = {
     control_port: 24800,
     public_key_b64: "PREVIEW_KEY",
   },
+  p2p_endpoint_id: "",
+  p2p_online: false,
+  p2p_custom_relay: false,
   interfaces: [
     { name: "bridge0", ip: "169.254.12.4", broadcast: "169.254.255.255", transport: "usb_direct" },
     { name: "en0", ip: "192.168.1.15", broadcast: "192.168.1.255", transport: "wifi" },
@@ -70,6 +73,8 @@ const FALLBACK_STATUS: LocalStatus = {
     secret_key_b64: "",
     control_port: 24800,
     discovery_port: 24801,
+    p2p_enabled: true,
+    p2p_relay_url: "",
     relay_server_addr: "127.0.0.1:24802",
     relay_room_code: "CR-4829-1034",
     prefer_wired: true,
@@ -142,7 +147,7 @@ export function App() {
   const [inboundPairing, setInboundPairing] = useState<PairingPrompt | null>(null);
   const [outboundPin, setOutboundPin] = useState<OutboundPinEvent | null>(null);
 
-  const [appVersion, setAppVersion] = useState("0.8.1");
+  const [appVersion, setAppVersion] = useState("0.9.0");
   const [updateInfo, setUpdateInfo] = useState<UpdateInfo | null>(null);
   const [updateBannerDismissed, setUpdateBannerDismissed] = useState(false);
   const [updateProgress, setUpdateProgress] = useState<UpdateProgress | null>(null);
@@ -235,6 +240,17 @@ export function App() {
       api.listenEvent<DeviceProfile>("profile-updated", (profile) => {
         setStatus((prev) => ({ ...prev, profile }));
       }),
+      api.listenEvent<{ online: boolean; custom_relay: boolean; endpoint_id: string }>(
+        "p2p-status-updated",
+        (ev) => {
+          setStatus((prev) => ({
+            ...prev,
+            p2p_online: ev.online,
+            p2p_custom_relay: ev.custom_relay,
+            p2p_endpoint_id: ev.endpoint_id || prev.p2p_endpoint_id,
+          }));
+        }
+      ),
       api.listenEvent<PairingPrompt>("pairing-request", (prompt) => {
         setInboundPairing(prompt);
       }),
@@ -369,6 +385,14 @@ export function App() {
   const handleConnectManualIp = (address: string) =>
     runAction(async () => {
       const session = await api.connectManualIp(address);
+      setStatus((prev) => ({ ...prev, session }));
+      const refreshed = await api.getStatus();
+      setStatus(refreshed);
+    });
+
+  const handleConnectP2p = (endpointId: string) =>
+    runAction(async () => {
+      const session = await api.connectP2p(endpointId);
       setStatus((prev) => ({ ...prev, session }));
       const refreshed = await api.getStatus();
       setStatus(refreshed);
@@ -584,6 +608,9 @@ export function App() {
           {activeTab === "devices" && (
             <DeviceList
               profile={status.profile}
+              p2pEndpointId={status.p2p_endpoint_id}
+              p2pOnline={status.p2p_online}
+              p2pCustomRelay={status.p2p_custom_relay}
               interfaces={status.interfaces}
               peers={status.discovered_peers}
               config={status.config}
@@ -596,6 +623,7 @@ export function App() {
               onSaveDevice={handleSaveDevice}
               onRemoveSavedDevice={handleRemoveSavedDevice}
               onConnectManualIp={handleConnectManualIp}
+              onConnectP2p={handleConnectP2p}
               onConnectRelay={handleConnectRelay}
               onToggleRelayHost={handleToggleRelayHost}
               onDisconnect={handleDisconnect}

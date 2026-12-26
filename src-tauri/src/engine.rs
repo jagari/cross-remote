@@ -13,6 +13,7 @@ use cross_remote_core::network::{
     accept_encrypted, connect_direct_dual, connect_smart_dual, decide_session_replacement,
     resolve_pairing_action, EstablishedTransport, PairingAction, SessionReplaceDecision,
 };
+use cross_remote_core::p2p::{derive_p2p_endpoint_id, is_valid_p2p_endpoint_id, P2pNode};
 use cross_remote_core::protocol::{
     ClipboardPayload, DeviceProfile, EdgeDirection, FileChunk, FileTransferOffer, InputEvent,
     LinkQuality, LinkTransport, LogicalKey, Message, MouseButton, OsType, RemoteVideoConfig,
@@ -150,6 +151,9 @@ pub struct DiagnosticsReport {
     pub uptime_secs: u64,
     pub tcp_listener_ok: bool,
     pub quic_listener_ok: bool,
+    pub p2p_online: bool,
+    pub p2p_custom_relay: bool,
+    pub p2p_endpoint_id: String,
     pub control_port: u16,
     pub discovery_port: u16,
     pub connected: bool,
@@ -173,6 +177,9 @@ pub struct DiagnosticsReport {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct LocalStatus {
     pub profile: DeviceProfile,
+    pub p2p_endpoint_id: String,
+    pub p2p_online: bool,
+    pub p2p_custom_relay: bool,
     pub interfaces: Vec<LocalInterfaceInfo>,
     pub permissions: PermissionStatus,
     pub config: AppConfig,
@@ -180,6 +187,114 @@ pub struct LocalStatus {
     pub discovered_peers: Vec<DiscoveredPeer>,
     pub clipboard_history: Vec<ClipboardHistoryItem>,
     pub transfers: Vec<TransferItem>,
+}
+
+/// Abstracts `quinn::Connection` (LAN/USB/VPN direct QUIC) and `iroh::endpoint::Connection`
+/// (Global WAN P2P QUIC) so both share the exact same 3-channel zero-HoL media pipeline.
+#[derive(Clone)]
+enum MultiStreamConn {
+    Quinn(quinn::Connection),
+    Iroh(iroh::endpoint::Connection),
+}
+
+enum MultiUniSend {
+    Quinn(quinn::SendStream),
+    Iroh(iroh::endpoint::SendStream),
+}
+
+enum MultiUniRecv {
+    Quinn(quinn::RecvStream),
+    Iroh(iroh::endpoint::RecvStream),
+}
+
+impl MultiStreamConn {
+    async fn open_uni(&self) -> Result<MultiUniSend> {
+        match self {
+            MultiStreamConn::Quinn(c) => Ok(MultiUniSend::Quinn(c.open_uni().await?)),
+            MultiStreamConn::Iroh(c) => Ok(MultiUniSend::Iroh(c.open_uni().await?)),
+        }
+    }
+
+    async fn accept_uni(&self) -> Result<MultiUniRecv> {
+        match self {
+            MultiStreamConn::Quinn(c) => Ok(MultiUniRecv::Quinn(c.accept_uni().await?)),
+            MultiStreamConn::Iroh(c) => Ok(MultiUniRecv::Iroh(c.accept_uni().await?)),
+        }
+    }
+
+    fn close(&self, reason: &[u8]) {
+        match self {
+            MultiStreamConn::Quinn(c) => c.close(0u32.into(), reason),
+            MultiStreamConn::Iroh(c) => c.close(0u32.into(), reason),
+        }
+    }
+}
+
+impl MultiUniSend {
+    async fn send_media(
+        &mut self,
+        enc: &cross_remote_core::crypto::MediaEncryptor,
+        seq: u64,
+        msg: &Message,
+    ) -> Result<usize> {
+        match self {
+            MultiUniSend::Quinn(s) => enc.send_frame(s, seq, msg).await,
+            MultiUniSend::Iroh(s) => enc.send_frame(s, seq, msg).await,
+        }
+    }
+
+    fn finish(&mut self) {
+        match self {
+            MultiUniSend::Quinn(s) => {
+                let _ = s.finish();
+            }
+            MultiUniSend::Iroh(s) => {
+                let _ = s.finish();
+            }
+        }
+    }
+
+    fn reset(&mut self) {
+        match self {
+            MultiUniSend::Quinn(s) => {
+                let _ = s.reset(0u32.into());
+            }
+            MultiUniSend::Iroh(s) => {
+                let _ = s.reset(0u32.into());
+            }
+        }
+    }
+}
+
+impl MultiUniRecv {
+    async fn read_seq(&mut self, dec: &cross_remote_core::crypto::MediaDecryptor) -> Result<u64> {
+        match self {
+            MultiUniRecv::Quinn(r) => dec.read_seq(r).await,
+            MultiUniRecv::Iroh(r) => dec.read_seq(r).await,
+        }
+    }
+
+    async fn recv_frame_after_seq(
+        &mut self,
+        dec: &cross_remote_core::crypto::MediaDecryptor,
+        seq: u64,
+    ) -> Result<(Message, usize)> {
+        match self {
+            MultiUniRecv::Quinn(r) => dec.recv_frame_after_seq(r, seq).await,
+            MultiUniRecv::Iroh(r) => dec.recv_frame_after_seq(r, seq).await,
+        }
+    }
+
+    fn stop(&mut self) {
+        match self {
+            MultiUniRecv::Quinn(r) => {
+                let _ = r.stop(0u32.into());
+            }
+            MultiUniRecv::Iroh(r) => {
+                let _ = r.stop(0u32.into());
+            }
+        }
+    }
 }
 
 struct ActiveSessionHandle {
@@ -235,6 +350,13 @@ pub struct EngineState {
     session_attach_lock: Arc<Mutex<()>>,
     /// Shared QUIC endpoint (server + client on UDP `control_port`).
     quic_node: Arc<RwLock<Option<QuicNode>>>,
+    /// Permanent deterministic iroh Global P2P ID (`EndpointId`) for this device.
+    local_p2p_id: String,
+    /// Hybrid Global P2P endpoint (`iroh`: built-in free global relays or custom self-hosted relay).
+    p2p_node: Arc<RwLock<Option<P2pNode>>>,
+    p2p_online: Arc<AtomicBool>,
+    p2p_custom_relay: Arc<AtomicBool>,
+    p2p_restart_notify: Arc<Notify>,
     /// Ephemeral STUN-primed QUIC node used when upgrading a Relay session to direct P2P QUIC.
     p2p_punch_node: Arc<Mutex<Option<(u64, QuicNode)>>>,
     next_session_id: Arc<AtomicU64>,
@@ -295,6 +417,7 @@ impl EngineState {
     pub fn initialize(app: AppHandle) -> Result<Arc<Self>> {
         let config = AppConfig::load_or_create().unwrap_or_else(|_| AppConfig::generate_default());
         let keypair = config.identity_keypair()?;
+        let local_p2p_id = derive_p2p_endpoint_id(&keypair).unwrap_or_default();
         let displays = list_displays();
 
         let profile = DeviceProfile {
@@ -334,6 +457,11 @@ impl EngineState {
             active_session: Arc::new(Mutex::new(None)),
             session_attach_lock: Arc::new(Mutex::new(())),
             quic_node: Arc::new(RwLock::new(None)),
+            local_p2p_id,
+            p2p_node: Arc::new(RwLock::new(None)),
+            p2p_online: Arc::new(AtomicBool::new(false)),
+            p2p_custom_relay: Arc::new(AtomicBool::new(false)),
+            p2p_restart_notify: Arc::new(Notify::new()),
             p2p_punch_node: Arc::new(Mutex::new(None)),
             next_session_id: Arc::new(AtomicU64::new(1)),
             pending_reverse_connect: Arc::new(Mutex::new(None)),
@@ -390,6 +518,7 @@ impl EngineState {
 
         engine.spawn_quic_listener();
         engine.spawn_tcp_listener();
+        engine.spawn_p2p_listener();
         engine.spawn_discovery_forwarder();
         engine.spawn_network_watcher();
         engine.spawn_connection_supervisor();
@@ -424,6 +553,145 @@ impl EngineState {
 
     async fn current_quic_node(&self) -> Option<QuicNode> {
         self.quic_node.read().await.clone()
+    }
+
+    async fn current_p2p_node(&self) -> Option<P2pNode> {
+        self.p2p_node.read().await.clone()
+    }
+
+    /// Hybrid Global P2P listener (`iroh`):
+    /// Automatically stays online using built-in free global relays (or a user-specified custom
+    /// HTTPS iroh-relay URL) so paired computers can connect from any network in the world with 1 click!
+    fn spawn_p2p_listener(self: &Arc<Self>) {
+        let engine = self.clone();
+        tauri::async_runtime::spawn(async move {
+            let mut retry_secs = 2u64;
+            loop {
+                let (enabled, custom_url, identity) = {
+                    let cfg = engine.config.read().await;
+                    let Ok(id) = cfg.identity_keypair() else {
+                        tokio::time::sleep(Duration::from_secs(5)).await;
+                        continue;
+                    };
+                    (cfg.p2p_enabled, cfg.p2p_relay_url.clone(), id)
+                };
+
+                if !enabled {
+                    engine.p2p_online.store(false, Ordering::Relaxed);
+                    engine.p2p_custom_relay.store(false, Ordering::Relaxed);
+                    if let Some(old) = engine.p2p_node.write().await.take() {
+                        old.close().await;
+                    }
+                    let _ = engine.app.emit(
+                        "p2p-status-updated",
+                        serde_json::json!({ "online": false, "custom_relay": false }),
+                    );
+                    engine.p2p_restart_notify.notified().await;
+                    continue;
+                }
+
+                let custom_opt = if custom_url.trim().is_empty() {
+                    None
+                } else {
+                    Some(custom_url.trim())
+                };
+
+                match P2pNode::start(&identity, custom_opt).await {
+                    Ok(node) => {
+                        retry_secs = 2;
+                        let is_custom = node.is_custom_relay();
+                        *engine.p2p_node.write().await = Some(node.clone());
+                        engine.p2p_custom_relay.store(is_custom, Ordering::Relaxed);
+
+                        // Mark P2P online once relay/DNS registration completes in background
+                        let online_eng = engine.clone();
+                        let online_node = node.clone();
+                        tauri::async_runtime::spawn(async move {
+                            let ok = online_node.wait_online(Duration::from_secs(10)).await;
+                            online_eng.p2p_online.store(ok, Ordering::Relaxed);
+                            let _ = online_eng.app.emit(
+                                "p2p-status-updated",
+                                serde_json::json!({ "online": ok, "custom_relay": is_custom }),
+                            );
+                            if ok {
+                                online_eng
+                                    .record_log(
+                                        "info",
+                                        format!(
+                                            "Global P2P online ({})",
+                                            if is_custom { "custom relay" } else { "built-in global relay" }
+                                        ),
+                                    )
+                                    .await;
+                            }
+                        });
+
+                        loop {
+                            tokio::select! {
+                                _ = engine.p2p_restart_notify.notified() => {
+                                    info!("Restarting Global P2P endpoint after config change");
+                                    break;
+                                }
+                                maybe_inc = node.accept() => {
+                                    let Some(incoming) = maybe_inc else {
+                                        break;
+                                    };
+                                    let eng = engine.clone();
+                                    let n = node.clone();
+                                    tauri::async_runtime::spawn(async move {
+                                        let Ok(id) = eng.config.read().await.identity_keypair() else {
+                                            return;
+                                        };
+                                        match n.accept_connection(incoming, &id).await {
+                                            Ok(iconn) => {
+                                                if let Err(err) = eng
+                                                    .attach_connection(
+                                                        EstablishedTransport::Iroh(iconn),
+                                                        false,
+                                                        false,
+                                                    )
+                                                    .await
+                                                {
+                                                    warn!("Incoming Global P2P session ended: {}", err);
+                                                }
+                                            }
+                                            Err(err) => {
+                                                warn!("Failed incoming Global P2P handshake: {}", err);
+                                            }
+                                        }
+                                    });
+                                }
+                            }
+                        }
+
+                        engine.p2p_online.store(false, Ordering::Relaxed);
+                        *engine.p2p_node.write().await = None;
+                        node.close().await;
+                    }
+                    Err(err) => {
+                        engine.p2p_online.store(false, Ordering::Relaxed);
+                        warn!(
+                            "Global P2P start failed (retrying in {}s): {}",
+                            retry_secs, err
+                        );
+                        engine
+                            .record_log(
+                                "warn",
+                                format!("Global P2P start failed (retry {}s): {}", retry_secs, err),
+                            )
+                            .await;
+                        tokio::select! {
+                            _ = engine.p2p_restart_notify.notified() => {
+                                retry_secs = 2;
+                            }
+                            _ = tokio::time::sleep(Duration::from_secs(retry_secs)) => {
+                                retry_secs = (retry_secs * 2).min(20);
+                            }
+                        }
+                    }
+                }
+            }
+        });
     }
 
     async fn record_log(&self, level: &str, message: impl Into<String>) {
@@ -626,6 +894,9 @@ impl EngineState {
                         .record_log("info", "Network change detected — refreshing discovery & routes")
                         .await;
                     engine.discovery.trigger_immediate_scan();
+                    if let Some(p2p) = engine.current_p2p_node().await {
+                        p2p.network_change().await;
+                    }
                     if engine.session_snapshot.read().await.connected {
                         // Probe active link immediately so QUIC migrates cleanly or a dead TCP
                         // socket fails fast instead of waiting for the full 12s watchdog.
@@ -1565,11 +1836,17 @@ impl EngineState {
 
     pub async fn connect_manual_ip(self: &Arc<Self>, address: &str) -> Result<SessionSnapshot> {
         self.intentional_disconnect.store(false, Ordering::Relaxed);
-        let full_addr = if address.contains(':') {
-            address.trim().to_string()
+        let trimmed = address.trim();
+        // Smart auto-detection: if the user pasted a Global P2P ID into the direct connect box,
+        // route straight through Global P2P QUIC!
+        if is_valid_p2p_endpoint_id(trimmed) {
+            return self.connect_p2p_id(trimmed).await;
+        }
+        let full_addr = if trimmed.contains(':') {
+            trimmed.to_string()
         } else {
             let port = self.config.read().await.control_port;
-            format!("{}:{}", address.trim(), port)
+            format!("{}:{}", trimmed, port)
         };
 
         let transport = full_addr
@@ -1590,6 +1867,36 @@ impl EngineState {
         )
         .await?;
         self.attach_connection(conn, true, false).await?;
+        Ok(self.session_snapshot.read().await.clone())
+    }
+
+    /// Connects to any peer across different networks (NAT <-> NAT) using its permanent
+    /// Global P2P ID (`iroh::EndpointId`) with automatic UDP hole-punching + relay fallback.
+    pub async fn connect_p2p_id(self: &Arc<Self>, endpoint_id: &str) -> Result<SessionSnapshot> {
+        self.intentional_disconnect.store(false, Ordering::Relaxed);
+        self.connect_p2p_id_internal(endpoint_id).await
+    }
+
+    async fn connect_p2p_id_internal(
+        self: &Arc<Self>,
+        endpoint_id: &str,
+    ) -> Result<SessionSnapshot> {
+        let trimmed = endpoint_id.trim();
+        if trimmed == self.local_p2p_id {
+            bail!("Cannot connect to this computer itself");
+        }
+        let p2p = self
+            .current_p2p_node()
+            .await
+            .context("Global P2P is disabled or still initializing")?;
+        let identity = self.config.read().await.identity_keypair()?;
+        self.record_log("info", format!("Dialing Global P2P ID {}...", &trimmed[..trimmed.len().min(10)]))
+            .await;
+        let conn = p2p
+            .connect_by_id(trimmed, &identity, Duration::from_secs(14))
+            .await?;
+        self.attach_connection(EstablishedTransport::Iroh(conn), true, false)
+            .await?;
         Ok(self.session_snapshot.read().await.clone())
     }
 
@@ -1626,6 +1933,10 @@ impl EngineState {
             .map(|a| a.trim().to_string())
             .filter(|a| !a.is_empty())
             .collect();
+        device.p2p_endpoint_id = device
+            .p2p_endpoint_id
+            .map(|id| id.trim().to_string())
+            .filter(|id| !id.is_empty());
         let updated = {
             let mut cfg = self.config.write().await;
             cfg.saved_devices.retain(|d| d.id != device.id);
@@ -1722,14 +2033,26 @@ impl EngineState {
             // 3) Unicast UDP reverse-connect fallback to saved IPs (works across routed VLAN/VPN
             //    or broadcast-blocked Wi-Fi even if the peer wasn't discovered via broadcast!)
             if let Some(Ok(snap)) = self
-                .try_reverse_connect(&saved.id, &saved_ips, Duration::from_secs(4))
+                .try_reverse_connect(&saved.id, &saved_ips, Duration::from_secs(2))
                 .await
             {
                 return Ok(snap);
             }
         }
 
-        // 4) Cloud Relay fallback
+        // 4) Global P2P QUIC (iroh: works across completely different networks with 1 click!)
+        if let Some(p2p_id) = saved.p2p_endpoint_id.as_deref() {
+            if !p2p_id.trim().is_empty() && self.current_p2p_node().await.is_some() {
+                match self.connect_p2p_id_internal(p2p_id).await {
+                    Ok(snap) => return Ok(snap),
+                    Err(err) => {
+                        last_err = Some(err);
+                    }
+                }
+            }
+        }
+
+        // 5) Legacy self-hosted TCP Cloud Relay fallback
         if let (Some(relay_addr), Some(room_code)) =
             (saved.relay_server.as_deref(), saved.relay_room_code.as_deref())
         {
@@ -1896,6 +2219,7 @@ impl EngineState {
             peer_pub_b64,
             remote_addr,
             mut transport,
+            incoming_p2p_endpoint_id,
             quic_extras,
         ): (
             Box<dyn tokio::io::AsyncRead + Unpin + Send>,
@@ -1906,10 +2230,11 @@ impl EngineState {
             String,
             String,
             LinkTransport,
+            Option<String>,
             Option<(
-                quinn::Connection,
-                quinn::SendStream,
-                quinn::RecvStream,
+                MultiStreamConn,
+                Box<dyn tokio::io::AsyncWrite + Unpin + Send>,
+                Box<dyn tokio::io::AsyncRead + Unpin + Send>,
                 cross_remote_core::crypto::EncryptedSender,
                 cross_remote_core::crypto::EncryptedReceiver,
                 cross_remote_core::crypto::MediaEncryptor,
@@ -1929,10 +2254,37 @@ impl EngineState {
                     pk,
                     q.remote_addr,
                     q.transport,
+                    None,
                     Some((
-                        q.connection,
-                        q.bulk_send,
-                        q.bulk_recv,
+                        MultiStreamConn::Quinn(q.connection),
+                        Box::new(q.bulk_send),
+                        Box::new(q.bulk_recv),
+                        bulk_tx_c,
+                        bulk_rx_c,
+                        media_enc,
+                        media_dec,
+                    )),
+                )
+            }
+            EstablishedTransport::Iroh(i) => {
+                let (bulk_tx_c, bulk_rx_c) = i.cipher.derive_bulk_pair()?;
+                let (media_enc, media_dec) = i.cipher.derive_media_pair()?;
+                let (c_tx, c_rx, sas, pk) = i.cipher.split();
+                let remote_p2p = i.remote_endpoint_id.clone();
+                (
+                    Box::new(i.control_recv),
+                    Box::new(i.control_send),
+                    c_tx,
+                    c_rx,
+                    sas,
+                    pk,
+                    i.remote_addr,
+                    i.transport,
+                    Some(remote_p2p),
+                    Some((
+                        MultiStreamConn::Iroh(i.connection),
+                        Box::new(i.bulk_send),
+                        Box::new(i.bulk_recv),
                         bulk_tx_c,
                         bulk_rx_c,
                         media_enc,
@@ -1952,6 +2304,7 @@ impl EngineState {
                     pk,
                     t.remote_addr,
                     t.transport,
+                    None,
                     None,
                 )
             }
@@ -2269,7 +2622,7 @@ impl EngineState {
                         )
                         .await;
                         if let Some((qconn, _, _, _, _, _, _)) = quic_extras {
-                            qconn.close(0u32.into(), b"glare-duplicate");
+                            qconn.close(b"glare-duplicate");
                         }
                         if let Some(tx) = reverse_connected_tx.take() {
                             let snap = self.session_snapshot.read().await.clone();
@@ -2311,7 +2664,7 @@ impl EngineState {
         // Auto-save connected peer in Saved Devices
         {
             let mut addrs = Vec::new();
-            if !remote_addr.starts_with("relay://") {
+            if !remote_addr.starts_with("relay://") && !remote_addr.starts_with("p2p://") {
                 addrs.push(remote_addr.clone());
             }
             if let Some(disc) = self
@@ -2346,6 +2699,7 @@ impl EngineState {
                     name: existing_name.unwrap_or_else(|| peer_profile.name.clone()),
                     os: peer_profile.os,
                     addresses: addrs,
+                    p2p_endpoint_id: incoming_p2p_endpoint_id.clone(),
                     relay_server: None,
                     relay_room_code: None,
                     public_key_b64: Some(peer_pub_b64.clone()),
@@ -2469,6 +2823,16 @@ impl EngineState {
             }
         }
 
+        // Share our permanent Global P2P ID with v4+ peers so both devices automatically
+        // remember each other for 1-click cross-network WAN reconnection later!
+        if peer_profile.protocol_version >= 4 {
+            let _ = msg_tx
+                .send(Message::P2pIdentity {
+                    endpoint_id: self.local_p2p_id.clone(),
+                })
+                .await;
+        }
+
         // Seamless Remote Desktop auto-resume: if the user had Remote Desktop open for this
         // peer before an unexpected drop or Wired/P2P hot-upgrade, restore streaming immediately!
         {
@@ -2526,7 +2890,7 @@ impl EngineState {
         });
 
         let mut sibling_handles: Vec<tauri::async_runtime::JoinHandle<()>> = vec![ping_handle];
-        let mut quic_conn_for_close: Option<quinn::Connection> = None;
+        let mut quic_conn_for_close: Option<MultiStreamConn> = None;
         let writer_failed = Arc::new(Notify::new());
 
         if let Some((
@@ -2688,15 +3052,15 @@ impl EngineState {
                             let seq = frame.seq;
                             if let Ok(Ok(n)) = tokio::time::timeout(
                                 Duration::from_secs(3),
-                                enc_c.send_frame(&mut uni, seq, &Message::ScreenFrame(frame)),
+                                uni.send_media(&enc_c, seq, &Message::ScreenFrame(frame)),
                             )
                             .await
                             {
-                                let _ = uni.finish();
+                                uni.finish();
                                 bs_c.fetch_add(n as u64, Ordering::Relaxed);
                                 fs_c.fetch_add(1, Ordering::Relaxed);
                             } else {
-                                let _ = uni.reset(0u32.into());
+                                uni.reset();
                             }
                         }
                     });
@@ -2717,16 +3081,16 @@ impl EngineState {
                     let pr_c = media_pong_ref.clone();
                     let seq_tracker = latest_rx_seq.clone();
                     tauri::async_runtime::spawn(async move {
-                        let Ok(seq) = dec_c.read_seq(&mut uni_recv).await else {
+                        let Ok(seq) = uni_recv.read_seq(&dec_c).await else {
                             return;
                         };
                         let prev = seq_tracker.load(Ordering::Relaxed);
                         if seq <= prev {
-                            let _ = uni_recv.stop(0u32.into());
+                            uni_recv.stop();
                             return;
                         }
                         if let Ok((Message::ScreenFrame(frame), n)) =
-                            dec_c.recv_frame_after_seq(&mut uni_recv, seq).await
+                            uni_recv.recv_frame_after_seq(&dec_c, seq).await
                         {
                             br_c.fetch_add(n as u64, Ordering::Relaxed);
                             pr_c.store(now_ms(), Ordering::Relaxed);
@@ -2931,7 +3295,7 @@ impl EngineState {
                 h.abort();
             }
             if let Some(qconn) = quic_conn_for_close {
-                qconn.close(0u32.into(), b"session-ended");
+                qconn.close(b"session-ended");
             }
             // Clear any P2P punch node owned by this session
             {
@@ -3419,6 +3783,45 @@ impl EngineState {
                             }
                         }
                     });
+                }
+            }
+            Message::P2pIdentity { endpoint_id } => {
+                let trimmed = endpoint_id.trim();
+                if is_valid_p2p_endpoint_id(trimmed) {
+                    let peer_id = self
+                        .session_snapshot
+                        .read()
+                        .await
+                        .peer
+                        .as_ref()
+                        .map(|p| p.device_id.clone());
+                    if let Some(pid) = peer_id {
+                        let updated_cfg = {
+                            let mut cfg = self.config.write().await;
+                            if let Some(sd) = cfg.saved_devices.iter_mut().find(|d| d.id == pid) {
+                                if sd.p2p_endpoint_id.as_deref() != Some(trimmed) {
+                                    sd.p2p_endpoint_id = Some(trimmed.to_string());
+                                    let _ = cfg.save();
+                                    Some(cfg.clone())
+                                } else {
+                                    None
+                                }
+                            } else {
+                                None
+                            }
+                        };
+                        if let Some(cfg_clone) = updated_cfg {
+                            let _ = self.app.emit("config-updated", &cfg_clone);
+                            self.record_log(
+                                "info",
+                                format!(
+                                    "Saved peer Global P2P ID ({}...)",
+                                    &trimmed[..trimmed.len().min(10)]
+                                ),
+                            )
+                            .await;
+                        }
+                    }
                 }
             }
             Message::Disconnect { .. } => {
@@ -3996,6 +4399,7 @@ impl EngineState {
             LinkTransport::Ethernet => "ethernet".to_string(),
             LinkTransport::Wifi => "wifi".to_string(),
             LinkTransport::Vpn => "vpn".to_string(),
+            LinkTransport::P2p => "p2p".to_string(),
             LinkTransport::Relay => "relay".to_string(),
             LinkTransport::Unknown => "unknown".to_string(),
         });
@@ -4131,6 +4535,11 @@ impl EngineState {
         if old_cfg.auto_reconnect != new_cfg.auto_reconnect && new_cfg.auto_reconnect {
             self.reconnect_wake.notify_one();
         }
+        if old_cfg.p2p_enabled != new_cfg.p2p_enabled
+            || old_cfg.p2p_relay_url.trim() != new_cfg.p2p_relay_url.trim()
+        {
+            self.p2p_restart_notify.notify_one();
+        }
         if old_cfg.language != new_cfg.language
             || old_cfg.show_tray_traffic != new_cfg.show_tray_traffic
             || old_cfg.show_tray_icon != new_cfg.show_tray_icon
@@ -4158,6 +4567,9 @@ impl EngineState {
             uptime_secs: self.started_at.elapsed().as_secs(),
             tcp_listener_ok: self.tcp_listener_ok.load(Ordering::Relaxed),
             quic_listener_ok: self.quic_listener_ok.load(Ordering::Relaxed),
+            p2p_online: self.p2p_online.load(Ordering::Relaxed),
+            p2p_custom_relay: self.p2p_custom_relay.load(Ordering::Relaxed),
+            p2p_endpoint_id: self.local_p2p_id.clone(),
             control_port: cfg.control_port,
             discovery_port: cfg.discovery_port,
             connected: snap.connected,
@@ -4184,6 +4596,9 @@ impl EngineState {
         profile.displays = list_displays();
         LocalStatus {
             profile,
+            p2p_endpoint_id: self.local_p2p_id.clone(),
+            p2p_online: self.p2p_online.load(Ordering::Relaxed),
+            p2p_custom_relay: self.p2p_custom_relay.load(Ordering::Relaxed),
             interfaces: list_local_interfaces(),
             permissions: check_permissions(),
             config: self.config.read().await.clone(),

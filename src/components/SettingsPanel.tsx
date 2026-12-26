@@ -56,6 +56,7 @@ export const SettingsPanel: React.FC<SettingsPanelProps> = ({
   onReplayOnboarding,
 }) => {
   const [deviceName, setDeviceName] = useState(config.device_name);
+  const [p2pRelayUrl, setP2pRelayUrl] = useState(config.p2p_relay_url ?? "");
   const [relayServer, setRelayServer] = useState(config.relay_server_addr);
   const [savedNotice, setSavedNotice] = useState(false);
 
@@ -63,6 +64,7 @@ export const SettingsPanel: React.FC<SettingsPanelProps> = ({
     await onUpdateConfig({
       ...config,
       device_name: deviceName.trim() || config.device_name,
+      p2p_relay_url: p2pRelayUrl.trim(),
       relay_server_addr: relayServer.trim() || config.relay_server_addr,
     });
     setSavedNotice(true);
@@ -422,6 +424,26 @@ export const SettingsPanel: React.FC<SettingsPanelProps> = ({
         <div className="flex items-center gap-2">
           <Network className="w-4 h-4 text-blue-600" />
           <h3 className="text-sm font-semibold text-slate-900">{t.settings.identityTitle}</h3>
+        </div>
+
+        <ToggleRow
+          title={t.settings.p2pEnabledTitle}
+          description={t.settings.p2pEnabledDesc}
+          checked={config.p2p_enabled ?? true}
+          onChange={(v) => onUpdateConfig({ ...config, p2p_enabled: v })}
+        />
+
+        <div>
+          <label className="text-xs font-medium text-slate-700">
+            {t.settings.p2pRelayUrlLabel}
+          </label>
+          <input
+            type="text"
+            value={p2pRelayUrl}
+            onChange={(e) => setP2pRelayUrl(e.target.value)}
+            placeholder={t.settings.p2pRelayUrlPlaceholder}
+            className="mt-1.5 w-full px-3 py-2 rounded-xl border border-slate-200 text-xs font-mono-code bg-slate-50/50 focus:outline-none focus:border-blue-500"
+          />
         </div>
 
         <div className="grid grid-cols-1 md:grid-cols-2 gap-4">

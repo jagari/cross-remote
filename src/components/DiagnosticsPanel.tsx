@@ -95,7 +95,13 @@ export const DiagnosticsPanel: React.FC<DiagnosticsPanelProps> = ({ t }) => {
                   ? `TCP ${t.diagnostics.healthy}`
                   : t.diagnostics.portError
               }
-              sub={`QUIC/TCP ${report.control_port} · UDP ${report.discovery_port}`}
+              sub={`QUIC/TCP ${report.control_port} · P2P ${
+                report.p2p_online
+                  ? report.p2p_custom_relay
+                    ? "Custom"
+                    : "Global"
+                  : "Off"
+              }`}
               ok={Boolean(report.quic_listener_ok || report.tcp_listener_ok)}
             />
             <MetricCard

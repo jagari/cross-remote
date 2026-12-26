@@ -85,6 +85,19 @@ export interface Translations {
     deleteDevice: string;
     editDevice: string;
     relayConfigured: string;
+    p2pReadyBadge: string;
+    p2pMyIdLabel: string;
+    p2pOnlineTag: string;
+    p2pOfflineTag: string;
+    p2pCustomRelayTag: string;
+    p2pBuiltInRelayTag: string;
+    p2pTitle: string;
+    p2pDesc: string;
+    p2pInputPlaceholder: string;
+    p2pConnectBtn: string;
+    p2pFieldOptional: string;
+    p2pCopyId: string;
+    advancedDockBtn: string;
   };
   layout: {
     title: string;
@@ -188,6 +201,10 @@ export interface Translations {
     identityTitle: string;
     deviceNameLabel: string;
     relayServerLabel: string;
+    p2pEnabledTitle: string;
+    p2pEnabledDesc: string;
+    p2pRelayUrlLabel: string;
+    p2pRelayUrlPlaceholder: string;
     saved: string;
     saveChanges: string;
     trustedTitle: (n: number) => string;
@@ -310,6 +327,7 @@ export const DICT: Record<ResolvedLang, Translations> = {
       ethernet: "유선 이더넷",
       wifi: "Wi-Fi 무선",
       vpn: "VPN / 메시 네트워크",
+      p2p: "글로벌 P2P (QUIC)",
       relay: "클라우드 릴레이 (E2EE)",
       unknown: "로컬 네트워크",
     },
@@ -372,6 +390,19 @@ export const DICT: Record<ResolvedLang, Translations> = {
       deleteDevice: "삭제",
       editDevice: "편집",
       relayConfigured: "릴레이 설정됨",
+      p2pReadyBadge: "외부망 P2P",
+      p2pMyIdLabel: "내 원격 P2P ID",
+      p2pOnlineTag: "온라인",
+      p2pOfflineTag: "대기 중",
+      p2pCustomRelayTag: "커스텀 릴레이",
+      p2pBuiltInRelayTag: "무료 글로벌 릴레이",
+      p2pTitle: "외부망 글로벌 P2P 연결 (자동 NAT 홀펀칭)",
+      p2pDesc: "다른 Wi-Fi·핫스팟 간 포트포워딩 없이 상대 P2P ID로 종단간 암호화 연결 · 1회 연결 후 자동 저장",
+      p2pInputPlaceholder: "상대 PC의 원격 P2P ID 붙여넣기",
+      p2pConnectBtn: "P2P 연결",
+      p2pFieldOptional: "원격 P2P ID (선택, 외부망 자동 연결용)",
+      p2pCopyId: "원격 P2P ID 복사",
+      advancedDockBtn: "외부망 P2P · 직접 IP",
     },
     layout: {
       title: "유니버설 디스플레이 배치",
@@ -479,9 +510,13 @@ export const DICT: Record<ResolvedLang, Translations> = {
       clipboardSyncDesc: "연결된 두 컴퓨터 간 복사 텍스트·이미지 실시간 공유",
       autoReconnectTitle: "신뢰된 기기 자동 재연결",
       autoReconnectDesc: "페어링된 기기 감지 시 클릭 없이 자동 재연결",
-      identityTitle: "기기 이름 및 릴레이 서버",
+      identityTitle: "기기 이름 및 외부망 연결",
       deviceNameLabel: "기기 표시 이름",
-      relayServerLabel: "기본 릴레이 서버 주소 (host:port)",
+      relayServerLabel: "레거시 TCP 릴레이 주소 (host:port)",
+      p2pEnabledTitle: "외부망 글로벌 P2P (자동 NAT 홀펀칭)",
+      p2pEnabledDesc: "다른 네트워크(집 ↔ 카페·학교·핫스팟)에서도 포트포워딩 없이 원클릭 P2P QUIC 연결",
+      p2pRelayUrlLabel: "커스텀 P2P 릴레이 URL (선택, HTTPS)",
+      p2pRelayUrlPlaceholder: "비워두면 무료 글로벌 릴레이 자동 사용 (예: https://relay.example.com)",
       saved: "저장됨",
       saveChanges: "변경사항 저장",
       trustedTitle: (n) => `신뢰된 기기 (${n})`,
@@ -614,6 +649,7 @@ export const DICT: Record<ResolvedLang, Translations> = {
       ethernet: "Wired Ethernet",
       wifi: "Wi-Fi",
       vpn: "VPN / Mesh",
+      p2p: "Global P2P (QUIC)",
       relay: "Cloud Relay (E2EE)",
       unknown: "LAN",
     },
@@ -676,6 +712,19 @@ export const DICT: Record<ResolvedLang, Translations> = {
       deleteDevice: "Remove",
       editDevice: "Edit",
       relayConfigured: "Relay Ready",
+      p2pReadyBadge: "WAN P2P",
+      p2pMyIdLabel: "My Remote P2P ID",
+      p2pOnlineTag: "Online",
+      p2pOfflineTag: "Standby",
+      p2pCustomRelayTag: "Custom Relay",
+      p2pBuiltInRelayTag: "Free Global Relay",
+      p2pTitle: "Cross-Network Global P2P (Auto NAT Hole-Punching)",
+      p2pDesc: "Connect across different Wi-Fi or 5G networks without port forwarding. Saved automatically after first pairing.",
+      p2pInputPlaceholder: "Paste peer Remote P2P ID",
+      p2pConnectBtn: "Connect P2P",
+      p2pFieldOptional: "Remote P2P ID (optional, for cross-network 1-click)",
+      p2pCopyId: "Copy Remote P2P ID",
+      advancedDockBtn: "Remote P2P & Manual IP",
     },
     layout: {
       title: "Universal Display Layout",
@@ -784,9 +833,13 @@ export const DICT: Record<ResolvedLang, Translations> = {
       clipboardSyncDesc: "Automatically sync copied text and images between connected computers.",
       autoReconnectTitle: "Auto-Reconnect Trusted Devices",
       autoReconnectDesc: "Reconnect seamlessly without prompts whenever a previously paired device comes online.",
-      identityTitle: "Device Identity & Relay Server",
+      identityTitle: "Device Identity & Cross-Network P2P",
       deviceNameLabel: "Device Display Name",
-      relayServerLabel: "Default Relay Server (host:port)",
+      relayServerLabel: "Legacy TCP Relay Server (host:port)",
+      p2pEnabledTitle: "Cross-Network Global P2P (Auto NAT Traversal)",
+      p2pEnabledDesc: "Enable 1-click encrypted QUIC P2P connections across different networks without port forwarding.",
+      p2pRelayUrlLabel: "Custom P2P Relay URL (optional, HTTPS)",
+      p2pRelayUrlPlaceholder: "Leave empty to use built-in free global relays (e.g. https://relay.example.com)",
       saved: "Saved!",
       saveChanges: "Save Changes",
       trustedTitle: (n) => `Trusted Devices (${n})`,

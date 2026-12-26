@@ -36,6 +36,17 @@ pub async fn connect_manual_ip(
 }
 
 #[tauri::command]
+pub async fn connect_p2p(
+    engine: State<'_, Arc<EngineState>>,
+    endpoint_id: String,
+) -> Result<SessionSnapshot, String> {
+    engine
+        .connect_p2p_id(&endpoint_id)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
 pub async fn connect_relay(
     engine: State<'_, Arc<EngineState>>,
     relay_addr: String,

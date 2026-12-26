@@ -1,6 +1,6 @@
 use serde::{Deserialize, Serialize};
 
-pub const PROTOCOL_VERSION: u16 = 3;
+pub const PROTOCOL_VERSION: u16 = 4;
 pub const MIN_COMPATIBLE_PROTOCOL_VERSION: u16 = 2;
 pub const DEFAULT_CONTROL_PORT: u16 = 24800;
 pub const DEFAULT_DISCOVERY_PORT: u16 = 24801;
@@ -80,16 +80,19 @@ pub enum LinkTransport {
     Vpn,
     Relay,
     Unknown,
+    /// Global NAT-traversing QUIC P2P via iroh (automatic UDP hole-punching + relay fallback).
+    P2p,
 }
 
 impl LinkTransport {
-    /// Higher value = preferred route (wired always beats wireless).
+    /// Higher value = preferred route (wired always beats wireless, LAN beats WAN P2P, P2P beats legacy TCP relay).
     pub fn priority(self) -> u8 {
         match self {
             LinkTransport::UsbDirect => 100,
             LinkTransport::Ethernet => 90,
             LinkTransport::Wifi => 60,
             LinkTransport::Vpn => 50,
+            LinkTransport::P2p => 45,
             LinkTransport::Relay => 20,
             LinkTransport::Unknown => 10,
         }
@@ -105,6 +108,7 @@ impl LinkTransport {
             LinkTransport::Ethernet => "Wired Ethernet",
             LinkTransport::Wifi => "Wi-Fi",
             LinkTransport::Vpn => "VPN / Mesh",
+            LinkTransport::P2p => "Global P2P (QUIC)",
             LinkTransport::Relay => "Cloud Relay",
             LinkTransport::Unknown => "Network",
         }
@@ -353,6 +357,11 @@ pub enum Message {
     PunchOffer {
         external_udp_addr: Option<String>,
         local_udp_addrs: Vec<String>,
+    },
+    /// v4+: Shares the peer's permanent iroh Global P2P EndpointId so future connections
+    /// across completely different networks work with 1 click (zero IP / zero room code).
+    P2pIdentity {
+        endpoint_id: String,
     },
 }
 
