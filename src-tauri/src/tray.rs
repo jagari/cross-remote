@@ -110,6 +110,8 @@ fn localized_transport(key: Option<&str>, ko: bool) -> &'static str {
         (Some("wifi"), false) => "Wi-Fi",
         (Some("vpn"), true) => "VPN",
         (Some("vpn"), false) => "VPN",
+        (Some("p2p"), true) => "글로벌 P2P",
+        (Some("p2p"), false) => "Global P2P",
         (Some("relay"), true) => "릴레이",
         (Some("relay"), false) => "Relay",
         (_, true) => "LAN",

@@ -224,6 +224,9 @@ pub struct SavedDevice {
     pub relay_server: Option<String>,
     #[serde(default)]
     pub relay_room_code: Option<String>,
+    /// Permanent iroh Global P2P EndpointId for zero-config cross-network (WAN) 1-click connect.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub p2p_endpoint_id: Option<String>,
     #[serde(default)]
     pub public_key_b64: Option<String>,
     #[serde(default)]
@@ -245,6 +248,13 @@ pub struct AppConfig {
     pub discovery_port: u16,
     pub relay_server_addr: String,
     pub relay_room_code: String,
+    /// Enables global NAT-traversing P2P QUIC (iroh) for 1-click connection across different networks.
+    #[serde(default = "default_true")]
+    pub p2p_enabled: bool,
+    /// Optional self-hosted HTTPS iroh-relay URL (e.g. `https://relay.example.com`).
+    /// When empty, uses the built-in free global P2P relay network automatically.
+    #[serde(default)]
+    pub p2p_relay_url: String,
     pub prefer_wired: bool,
     pub auto_reconnect: bool,
     #[serde(default = "default_true")]
@@ -312,6 +322,8 @@ impl AppConfig {
             discovery_port: DEFAULT_DISCOVERY_PORT,
             relay_server_addr: format!("127.0.0.1:{}", DEFAULT_RELAY_PORT),
             relay_room_code: room_code,
+            p2p_enabled: true,
+            p2p_relay_url: String::new(),
             prefer_wired: true,
             auto_reconnect: true,
             auto_check_updates: true,
@@ -375,6 +387,9 @@ impl AppConfig {
             if device.relay_room_code.is_none() {
                 device.relay_room_code = existing.relay_room_code.clone();
             }
+            if device.p2p_endpoint_id.is_none() {
+                device.p2p_endpoint_id = existing.p2p_endpoint_id.clone();
+            }
             if device.public_key_b64.is_none() {
                 device.public_key_b64 = existing.public_key_b64.clone();
             }
@@ -435,6 +450,7 @@ mod tests {
             addresses: vec!["192.168.0.10:24800".into()],
             relay_server: None,
             relay_room_code: None,
+            p2p_endpoint_id: Some("p2p-endpoint-123".into()),
             public_key_b64: None,
             pinned: true,
             last_connected_ms: 100,
@@ -453,6 +469,7 @@ mod tests {
             addresses: vec!["192.168.0.11:24800".into()],
             relay_server: None,
             relay_room_code: None,
+            p2p_endpoint_id: None,
             public_key_b64: Some("pk".into()),
             pinned: true,
             last_connected_ms: 200,

@@ -24,6 +24,8 @@ export const api = {
     invoke<SessionSnapshot>("connect_peer", { deviceId }),
   connectManualIp: (address: string) =>
     invoke<SessionSnapshot>("connect_manual_ip", { address }),
+  connectP2p: (endpointId: string) =>
+    invoke<SessionSnapshot>("connect_p2p", { endpointId }),
   connectRelay: (relayAddr: string, roomCode: string) =>
     invoke<SessionSnapshot>("connect_relay", { relayAddr, roomCode }),
   startRelayHost: () => invoke<void>("start_relay_host"),
@@ -103,6 +105,12 @@ export function transportBadgeStyle(transport: string): {
       return {
         label: "VPN / Mesh",
         className: "bg-[#F5F3FF] text-[#6D28D9] border-[#DDD6FE]",
+        isWired: false,
+      };
+    case "p2p":
+      return {
+        label: "Global P2P (QUIC)",
+        className: "bg-[#ECFEFF] text-[#0E7490] border-[#A5F3FC]",
         isWired: false,
       };
     case "relay":

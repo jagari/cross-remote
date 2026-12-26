@@ -60,6 +60,7 @@ pub fn run() {
             commands::get_status,
             commands::connect_peer,
             commands::connect_manual_ip,
+            commands::connect_p2p,
             commands::connect_relay,
             commands::start_relay_host,
             commands::stop_relay_host,

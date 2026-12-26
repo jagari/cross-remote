@@ -4,6 +4,7 @@ pub mod discovery;
 pub mod keymap;
 pub mod layout;
 pub mod network;
+pub mod p2p;
 pub mod protocol;
 pub mod quic;
 pub mod relay;

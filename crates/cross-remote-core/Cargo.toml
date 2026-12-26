@@ -26,3 +26,4 @@ bytes.workspace = true
 quinn.workspace = true
 rustls.workspace = true
 rcgen.workspace = true
+iroh.workspace = true

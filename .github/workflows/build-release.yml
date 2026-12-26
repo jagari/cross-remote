@@ -117,6 +117,47 @@ jobs:
           path: all-assets
           merge-multiple: true
 
+      - name: Generate rate-limit-free latest.json manifest
+        shell: bash
+        run: |
+          TAG="${GITHUB_REF_NAME}"
+          VER="${TAG#v}"
+          REPO="${GITHUB_REPOSITORY}"
+          python3 - "$TAG" "$VER" "$REPO" <<'PY'
+          import hashlib, json, os, sys
+
+          tag, ver, repo = sys.argv[1], sys.argv[2], sys.argv[3]
+          assets_dir = "all-assets"
+          assets = []
+          for name in sorted(os.listdir(assets_dir)):
+              if name == "latest.json":
+                  continue
+              path = os.path.join(assets_dir, name)
+              if not os.path.isfile(path):
+                  continue
+              h = hashlib.sha256()
+              with open(path, "rb") as f:
+                  for chunk in iter(lambda: f.read(1024 * 1024), b""):
+                      h.update(chunk)
+              assets.append({
+                  "name": name,
+                  "download_url": f"https://github.com/{repo}/releases/download/{tag}/{name}",
+                  "size": os.path.getsize(path),
+                  "sha256": h.hexdigest(),
+              })
+
+          manifest = {
+              "version": ver,
+              "release_url": f"https://github.com/{repo}/releases/tag/{tag}",
+              "release_notes": f"Cross Remote {tag}",
+              "assets": assets,
+          }
+          out_path = os.path.join(assets_dir, "latest.json")
+          with open(out_path, "w", encoding="utf-8") as f:
+              json.dump(manifest, f, indent=2)
+          print(open(out_path).read())
+          PY
+
       - name: Publish GitHub Release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
